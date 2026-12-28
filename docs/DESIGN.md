@@ -27,8 +27,8 @@ Por eso:
 
 ```
 WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/TDM
-          ─► extracción de texto ─► calidad ─► idioma ─► datos personales
-          ─► dedup ─► JSONL y/o shards de Auralis
+          ─► bloques ─► contenido principal ─► idioma ─► calidad
+          ─► datos personales ─► dedup ─► JSONL y/o shards de Auralis
 ```
 
 | Paso | Estado | Módulo |
@@ -37,13 +37,13 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Respuesta HTTP: estado, cabeceras, `charset` | hecho | `http` |
 | Exclusiones: `X-Robots-Tag: noai`, `tdm-reservation`, `<meta name="robots">` | hecho | `pipeline`, `robots` |
 | Texto de HTML: quita `script`/`style`/`head`, un bloque por línea, entidades, UTF-8 o Windows-1252 | hecho, básico | `extract` |
-| Filtros: longitud mínima, proporción de letras, líneas repetidas | hecho | `pipeline` |
+| Contenido principal: quita menús, pies, barras laterales y listas de enlaces | hecho | `content` |
+| Calidad por reglas (Gopher/C4) con palabras vacías por lengua | hecho | `quality` |
 | Deduplicación aproximada MinHash + LSH (16 × 8, umbral 0,8) | hecho, en memoria | `dedup` |
 | Salida JSONL con procedencia y sha256 por documento | hecho | `pipeline` |
 | Identificación de idioma propia, n-gramas de caracteres 1–4 | hecho; falta entrenarla con Wikipedia | `langid` |
 | Datos personales: correos, teléfonos, DNI/NIE e IBAN válidos | hecho | `pii` |
 | Salida en shards para `auralis dataset build` | hecho | `shards` |
-| Contenido principal (quitar menús, pies, publicidad) | pendiente | — |
 | Filtro de calidad aprendido | pendiente | — |
 | Deduplicación distribuida entre corpus y máquinas | pendiente | — |
 
@@ -85,6 +85,22 @@ Un texto mezclado da una lengua con buen margen (la mayoritaria): el margen
 mide duda entre lenguas, no mezcla. Detectar mezclas por párrafo es trabajo
 pendiente.
 
+**Lenguas que el modelo no tiene.** El margen solo compara lenguas del
+modelo: con el de Europarl, las páginas en alemán salían como inglés con buen
+margen. Por eso cada documento lleva también `lang_fit`: la log-verosimilitud
+media por n-grama en la lengua elegida más la entropía de esa lengua, que se
+calcula del propio modelo al cargarlo. Vale cerca de 0 para texto de esa
+lengua y es muy negativo para otras. Con las páginas de trafilatura:
+
+| | Mínimo | Mediana | Máximo |
+|---|---|---|---|
+| es, en, fr, pt, it (227 páginas) | −1,05 | −0,41 | −0,04 |
+| alemán, polaco y demás (342 páginas) | −3,30 | −1,98 | −0,34 |
+
+Con `--min-lang-fit -1.25`, el valor por defecto, se aceptan las 227 y se
+rechazan 336 de las 342. El umbral está elegido con estas mismas páginas: hay
+que revisarlo con el modelo definitivo y otra muestra.
+
 ### Datos personales
 
 `pii` sustituye por marcas (`<EMAIL>`, `<TELEFONO>`, `<DNI>`, `<IBAN>`):
@@ -102,12 +118,66 @@ una línea vacía) y `shards.tsv` con bytes, sha256 y documentos de cada uno. El
 shard lo deciden los 4 primeros bytes del sha256 del texto, así que no
 depende del orden de entrada. Probado con `auralis dataset build`.
 
+### Contenido principal
+
+`extract` divide la página en bloques (párrafos, elementos de lista,
+celdas…) y anota en cada uno cuántos caracteres son de enlaces y si está
+dentro de un accesorio: `nav`, `footer`, `aside`, `menu`, los `role` de
+navegación, cabecera y pie, y clases o id como `site-footer`,
+`cookie_banner` o `navbar`. Una clase solo cuenta si la palabra va al
+principio o al final del nombre y no hay ninguna de contenido (`content`,
+`post`, `article`, `entry`…): `content-sidebar-wrap` y `tab-menu--product`
+no son accesorios. `html`, `body`, `main`, `article` y `form` nunca lo son
+por su clase.
+
+`content` clasifica los bloques como en jusText, simplificado: malo si es
+accesorio o más de la mitad son enlaces; bueno si tiene 12 palabras o más,
+termina como una frase y casi no tiene enlaces, o si tiene 40 o más; corto,
+el resto. Los cortos se quedan si son un título antes de texto bueno o están
+entre dos bloques buenos. Un bloque de 80 palabras o más, sin enlaces y que
+termina en frase se queda aunque esté marcado como accesorio: con HTML mal
+cerrado la marca se extiende de más.
+
+`auralis-crawl html PÁGINA --all` muestra cada bloque y por qué se queda o
+se descarta.
+
+**Medida** con las 1 018 páginas de prueba de
+[trafilatura](https://github.com/adbar/trafilatura) (`tests/evaldata.json`:
+noticias, blogs y tiendas; 689 en alemán, 170 en inglés, 48 en español), que
+dan para cada página frases que deben salir y frases que no:
+
+| | Frases que deben salir y salen | Frases que no deben salir y no salen | Páginas vacías |
+|---|---|---|---|
+| Todos los bloques | 94,6 % | 4,0 % | 3 |
+| Contenido principal | 77,4 % | 89,0 % | 67 |
+| Contenido principal, solo español | 83,9 % | 87,9 % | 3 |
+
+Para un corpus importa más lo segundo (que no entre basura) que lo
+primero. Probé a dejar entrar frases de 5 o más palabras pegadas a un bloque
+bueno: sube la primera columna al 79,8 % pero la segunda baja al 86,5 % (al
+79 % en español), así que no se usa. trafilatura llega más lejos en su
+propio conjunto; esto es una primera versión sin listas por lengua.
+
+La medida destapó dos fallos que ya estaban en `main`: el decodificador de
+entidades entraba en pánico si había un carácter de varios bytes cerca de un
+`&`, y `<form>` estaba entre los elementos que se ignoran, lo que dejaba sin
+texto las páginas ASP.NET, que envuelven todo en un formulario. Sacando
+todos los bloques, las páginas vacías bajaron de 132 a 3.
+
 ### Calidad
 
-Primero heurísticas (las actuales más las de C4/Gopher: palabras por frase,
-símbolos, listas de viñetas, líneas que acaban en puntuación). Después, un
-clasificador pequeño entrenado por nosotros que distinga páginas parecidas a
-Wikipedia o a los libros de dominio público de C1 de páginas web al azar.
+`quality` aplica, por este orden, las reglas de Gopher y C4 adaptadas: entre
+50 y 100 000 palabras, longitud media de palabra de 3 a 10, como mucho 0,1
+`#` o elipsis por palabra, como mucho un 90 % de líneas con viñeta y un 30 %
+acabadas en elipsis, al menos un 80 % de palabras con alguna letra, al menos
+2 palabras vacías distintas de la lengua, al menos un 60 % de letras y como
+mucho un 30 % de líneas repetidas. Las palabras vacías son listas propias,
+cortas, para es, en, pt, ca, fr e it; con lengua detectada se usa la suya y,
+si no, la unión. El informe cuenta los descartes por regla.
+
+Lo siguiente es un clasificador pequeño, entrenado por nosotros, que
+distinga páginas parecidas a Wikipedia o a los libros de C1 de páginas web
+al azar.
 
 ### Deduplicación a escala
 

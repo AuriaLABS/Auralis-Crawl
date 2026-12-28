@@ -122,6 +122,9 @@ pub struct Model {
     totals: Vec<u64>,
     /// log P(casilla | lengua), [lengua][casilla].
     logp: Vec<Vec<f32>>,
+    /// Entropía de cada lengua, en nats por n-grama: lo que cuesta de media
+    /// un n-grama de su propio texto.
+    entropy: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +134,11 @@ pub struct Guess {
     /// texto ambiguo, mezclado o demasiado corto.
     pub margin: f64,
     pub second: Option<String>,
+    /// Log-verosimilitud media por n-grama en la lengua elegida más su
+    /// entropía, en nats: cerca de 0 o positivo si el texto se parece a esa
+    /// lengua como su propio texto de entrenamiento; muy negativo si es de una
+    /// lengua que el modelo no tiene, aunque gane alguna por margen.
+    pub fit: f64,
 }
 
 impl Model {
@@ -149,6 +157,19 @@ impl Model {
                     .map(|&x| ((x as f64 + ALPHA).ln() - denom) as f32)
                     .collect()
             })
+            .collect::<Vec<Vec<f32>>>();
+        let entropy = counts
+            .iter()
+            .zip(&totals)
+            .zip(&logp)
+            .map(|((c, &t), lp)| {
+                let t = t.max(1) as f64;
+                -c.iter()
+                    .zip(lp)
+                    .filter(|(&x, _)| x > 0)
+                    .map(|(&x, &l)| x as f64 / t * l as f64)
+                    .sum::<f64>()
+            })
             .collect();
         Self {
             buckets,
@@ -156,6 +177,7 @@ impl Model {
             counts,
             totals,
             logp,
+            entropy,
         }
     }
 
@@ -193,6 +215,7 @@ impl Model {
             lang: self.langs[best].clone(),
             margin,
             second,
+            fit: score[best] / n as f64 + self.entropy[best],
         })
     }
 

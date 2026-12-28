@@ -2,7 +2,9 @@
 //!
 //! - [`warc`]: lectura en streaming de WARC (Common Crawl, Internet Archive).
 //! - [`http`]: respuestas HTTP guardadas en los registros `response`.
-//! - [`extract`]: texto y señales de derechos de una página HTML.
+//! - [`extract`]: bloques de texto y señales de derechos de una página HTML.
+//! - [`content`]: contenido principal (sin menús, pies, listas de enlaces).
+//! - [`quality`]: reglas de calidad tipo Gopher, con palabras vacías por lengua.
 //! - [`robots`]: robots.txt (RFC 9309) y exclusiones de IA.
 //! - [`dedup`]: deduplicación aproximada con MinHash y LSH.
 //! - [`langid`]: identificación de idioma propia (n-gramas de caracteres).
@@ -12,12 +14,14 @@
 //!
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
 
+pub mod content;
 pub mod dedup;
 pub mod extract;
 pub mod http;
 pub mod langid;
 pub mod pii;
 pub mod pipeline;
+pub mod quality;
 pub mod robots;
 pub mod shards;
 pub mod warc;

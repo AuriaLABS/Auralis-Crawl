@@ -5,8 +5,9 @@ Herramientas en Rust para construir los corpus de
 procedencia de cada documento y respetando las exclusiones de sus autores.
 
 - **Pipeline de WARC**: lee rastreos ya hechos (Common Crawl, Internet
-  Archive), extrae el texto de las páginas HTML, descarta las que reservan sus
-  derechos para IA o minería de datos, filtra, detecta la lengua con un modelo
+  Archive), extrae el contenido principal de las páginas HTML (sin menús ni
+  pies), descarta las que reservan sus derechos para IA o minería de datos,
+  aplica reglas de calidad, detecta la lengua con un modelo
   propio, borra datos personales, deduplica y escribe shards para
   `auralis dataset build`.
 - **Rastreador dirigido** (en diseño): solo dominios aprobados, robots.txt y
@@ -28,6 +29,9 @@ target/release/auralis-crawl langid train --out c2.alid es=es.txt pt=pt.txt en=e
 # Solo español y portugués, en 64 shards para auralis dataset build
 target/release/auralis-crawl warc --langid c2.alid --lang es,pt \
     --out-dir c2 --shards 64 CC-MAIN-*.warc.gz
+
+# Contenido principal de una página, y por qué se descarta cada bloque
+target/release/auralis-crawl html pagina.html --all
 
 # ¿Puede AuralisCrawl pedir esta ruta según este robots.txt?
 target/release/auralis-crawl robots robots.txt /ruta
