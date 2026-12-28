@@ -30,6 +30,12 @@ target/release/auralis-crawl langid train --out c2.alid es=es.txt pt=pt.txt en=e
 target/release/auralis-crawl warc --langid c2.alid --lang es,pt \
     --out-dir c2 --shards 64 CC-MAIN-*.warc.gz
 
+# Muchos WARC: en paralelo, reanudable y repartido entre máquinas
+target/release/auralis-crawl batch --list warc.paths --worker 0/4 --jobs 16 \
+    --langid c2.alid --lang es,pt --work-dir trabajo-0
+# ...y deduplicación global de los directorios de todas las máquinas
+target/release/auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 trabajo-2 trabajo-3
+
 # Contenido principal de una página, y por qué se descarta cada bloque
 target/release/auralis-crawl html pagina.html --all
 

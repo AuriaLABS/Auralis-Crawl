@@ -103,7 +103,7 @@ pub struct Doc {
 pub struct Pipeline {
     cfg: Config,
     index: Option<dedup::Index>,
-    model: Option<langid::Model>,
+    model: Option<std::sync::Arc<langid::Model>>,
     pub kept: u64,
     pub skipped: BTreeMap<Skip, u64>,
     pub pii: pii::Counts,
@@ -118,7 +118,7 @@ impl Pipeline {
         Self::with_model(cfg, None)
     }
 
-    pub fn with_model(cfg: Config, model: Option<langid::Model>) -> Self {
+    pub fn with_model(cfg: Config, model: Option<std::sync::Arc<langid::Model>>) -> Self {
         Self {
             index: cfg.dedup.map(dedup::Index::new),
             cfg,
@@ -322,7 +322,7 @@ mod tests {
             langs: vec!["es".into()],
             ..Config::default()
         };
-        let mut p = Pipeline::with_model(cfg, Some(t.finish()));
+        let mut p = Pipeline::with_model(cfg, Some(std::sync::Arc::new(t.finish())));
         let es = body(6).replace("</p>", " Escribe a hidalgo@mancha.es.</p>");
         let doc = p.process(&response("es", "", &es), "f").unwrap();
         assert_eq!(doc.lang.as_deref(), Some("es"));

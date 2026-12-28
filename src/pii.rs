@@ -35,16 +35,16 @@ struct Patterns {
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| Patterns {
-        email: Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b").unwrap(),
-        iban: Regex::new(r"(?i)\b([A-Z]{2}\d{2})((?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,3})?)\b")
+        email: Regex::new(r"(?i)(?-u:\b)[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?-u:\b)").unwrap(),
+        iban: Regex::new(r"(?i)(?-u:\b)([A-Z]{2}[0-9]{2})((?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,3})?)(?-u:\b)")
             .unwrap(),
-        id: Regex::new(r"(?i)\b(?:([XYZ])[- ]?)?(\d{7,8})[- ]?([A-Z])\b").unwrap(),
+        id: Regex::new(r"(?i)(?-u:\b)(?:([XYZ])[- ]?)?([0-9]{7,8})[- ]?([A-Z])(?-u:\b)").unwrap(),
         // Sin puntos como separador: en español marcan los miles (700.000.000).
         phone_es: Regex::new(
-            r"(?:(?:\+|\b00)34[ -]?)?\b(?:[6789]\d{8}|[6789]\d{2}[ -]\d{3}[ -]\d{3}|[6789]\d{2}(?:[ -]\d{2}){3}|[89]\d[ -]\d{3}(?:[ -]\d{2}){2})\b",
+            r"(?:(?:\+|(?-u:\b)00)34[ -]?)?(?-u:\b)(?:[6789][0-9]{8}|[6789][0-9]{2}[ -][0-9]{3}[ -][0-9]{3}|[6789][0-9]{2}(?:[ -][0-9]{2}){3}|[89][0-9][ -][0-9]{3}(?:[ -][0-9]{2}){2})(?-u:\b)",
         )
         .unwrap(),
-        phone_intl: Regex::new(r"\+[1-9]\d{0,2}(?:[ -]?\d{2,4}){2,5}\b").unwrap(),
+        phone_intl: Regex::new(r"\+[1-9][0-9]{0,2}(?:[ -]?[0-9]{2,4}){2,5}(?-u:\b)").unwrap(),
     })
 }
 
@@ -92,11 +92,26 @@ pub fn valid_iban(iban: &str) -> bool {
 pub fn redact(text: &str) -> (String, Counts) {
     let p = patterns();
     let mut c = Counts::default();
+    // Filtros previos baratos: sin `@` no hay correos; sin bastantes cifras no
+    // hay teléfonos, DNI ni IBAN. Así casi ningún texto pasa por las regex.
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    let has_at = text.contains('@');
+    let has_plus = text.contains('+');
+    if !has_at && digits < 7 {
+        return (text.to_string(), c);
+    }
 
-    let t = p.email.replace_all(text, |_: &regex::Captures| {
-        c.email += 1;
-        "<EMAIL>"
-    });
+    let t: std::borrow::Cow<str> = if has_at {
+        p.email.replace_all(text, |_: &regex::Captures| {
+            c.email += 1;
+            "<EMAIL>"
+        })
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if digits < 7 {
+        return (t.into_owned(), c);
+    }
     let t = p.iban.replace_all(&t, |m: &regex::Captures| {
         if valid_iban(&m[0]) {
             c.iban += 1;
@@ -119,10 +134,14 @@ pub fn redact(text: &str) -> (String, Counts) {
         c.phone += 1;
         "<TELEFONO>"
     });
-    let t = p.phone_intl.replace_all(&t, |_: &regex::Captures| {
-        c.phone += 1;
-        "<TELEFONO>"
-    });
+    let t = if has_plus {
+        p.phone_intl.replace_all(&t, |_: &regex::Captures| {
+            c.phone += 1;
+            "<TELEFONO>"
+        })
+    } else {
+        t
+    };
     (t.into_owned(), c)
 }
 
