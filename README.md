@@ -39,6 +39,13 @@ target/release/auralis-crawl batch --list warc.paths.gz \
 # ...y deduplicación global de los directorios de todas las máquinas
 target/release/auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 trabajo-2 trabajo-3
 
+# Rastreo propio: la lista de C2 que va dentro del programa, descubriendo
+# hasta 2000 sitios, solo páginas en las lenguas de C2 (se reanuda al relanzar)
+target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
+    --langid idioma.alid --lang es,en,pt,ca,fr,it
+target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
+    --langid idioma.alid --lang es,en,pt,ca,fr,it
+
 # Contenido principal de una página, y por qué se descarta cada bloque
 target/release/auralis-crawl html pagina.html --all
 

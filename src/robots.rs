@@ -155,6 +155,12 @@ fn normalize_path(p: &str) -> String {
     out
 }
 
+/// ¿Encaja `path` con un patrón de robots.txt (`*` y `$` final)? Normaliza
+/// el escapado de los dos. Lo usan también las reglas de TDMRep.
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    matches(&normalize_path(pattern), &normalize_path(path))
+}
+
 /// Coincidencia de prefijo con `*` y `$` final.
 fn matches(pattern: &str, path: &str) -> bool {
     let (pat, anchored) = match pattern.strip_suffix('$') {

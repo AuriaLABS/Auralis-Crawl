@@ -14,14 +14,9 @@ procesado va a almacenamiento, nunca a git.
 
 ## Relación con la política de datos de Auralis
 
-El ROADMAP de Auralis fija para C2 que **no se rastrea la web por cuenta
-propia**: C2 usa conjuntos publicados para entrenar (FineWeb-2, Wikipedia…).
-Por eso:
-
-- La **pieza 1** puede servir ya a C2, para reprocesar esos mismos rastreos con
-  filtros propios o para cubrir lenguas que faltan.
-- La **pieza 2** está pensada para C3 en adelante. Usarla para C2 exige cambiar
-  antes esa línea del ROADMAP.
+El ROADMAP de Auralis acepta para C2 Common Crawl procesado con Auralis-Crawl
+y, desde diciembre de 2026, el rastreo propio con la pieza 2 y sus reglas, que
+no se pueden desactivar.
 
 ## Pieza 1: pipeline de WARC
 
@@ -313,27 +308,45 @@ Para pasar de unos 400 M de documentos hay que repartir también `dedup`:
 cada máquina se queda con las claves cuyo hash le toca y después se unen los
 grupos. Es el siguiente paso cuando haga falta.
 
-## Pieza 2: rastreador dirigido
+## Pieza 2: rastreador (`crawl`)
 
-Solo se rastrea lo que está en `sources/allowlist.toml` (por crear), con un
-responsable y un motivo por dominio. Reglas, que el código hace cumplir y no
-se pueden desactivar por opción:
+Empieza por una lista de sitios con un motivo por sitio. La de C2 va dentro
+del programa (`sitios/c2.toml`, unos 45 sitios de las seis lenguas:
+bibliotecas digitales, universidades, revistas en acceso abierto, prensa con
+licencia libre, organismos públicos); `--sites` usa otra. Desde lo que guarda
+va **descubriendo** sitios nuevos (`--explore N`, por defecto 2000): un host
+entra si las páginas guardadas de un sitio lo enlazan 2 veces o más, como
+mucho 3 hosts por dominio y 300 páginas por sitio descubierto, los más
+enlazados primero. Con `--langid` y `--lang`, una página en otra lengua ni se
+guarda ni se siguen sus enlaces, así que la exploración se queda en las lenguas
+de C2. Un sitio que no da ninguna página útil en sus 50 primeras peticiones se
+deja.
+
+Reglas, que el código hace cumplir y no se pueden desactivar por opción:
 
 - **robots.txt (RFC 9309)** con el token `AuralisCrawl`; si no se puede leer
-  por un error 5xx, no se rastrea ese sitio. `Crawl-delay` se respeta.
-- **Reservas TDM**: `tdm-reservation` en cabecera o `<meta>`, el fichero
-  `/.well-known/tdmrep.json` (W3C TDMRep) y `X-Robots-Tag`/`meta robots` con
-  `noai`. Con reserva, la página no se guarda.
-- **Sin saltarse medidas técnicas**: nada detrás de registro, muro de pago o
-  CAPTCHA. Lista de dominios de piratería excluidos.
-- **Identificable**: `User-Agent: AuralisCrawl/<versión> (+https://github.com/AuriaLABS/Auralis-Crawl)`
-  con una dirección de contacto para pedir exclusiones, que se atienden.
-- **Educado**: una conexión por dominio, como mínimo 1 s entre peticiones
-  (o el `Crawl-delay`, si es mayor), y retroceso ante 429 y 503.
-- **APIs antes que HTML**: si la fuente tiene API de datos abiertos (BOE, por
-  ejemplo), se usa la API y se aceptan sus condiciones de reutilización.
-- **Procedencia**: cada respuesta se guarda en WARC propio con fecha, URL y
-  cabeceras; el pipeline de la pieza 1 lo procesa igual que Common Crawl.
+  por un error 5xx o de red, no se rastrea ese sitio. `Crawl-delay` se respeta.
+- **Reservas TDM**: el fichero `/.well-known/tdmrep.json` (W3C TDMRep), que
+  hace que lo reservado ni se pida; `tdm-reservation` y `X-Robots-Tag: noai`
+  en cabecera, que hacen que no se guarde. Las de `<meta>` las quita el
+  pipeline.
+- **Sin saltarse medidas técnicas**: solo GET, sin cookies ni formularios; un
+  401 o 403 se anota y se deja. No se rastrean redes sociales ni servicios con
+  todo detrás de registro, buscadores, tiendas, acortadores, Wikimedia (se usan
+  sus volcados), dominios reservados ni sitios de piratería (`crawl::DENY` y
+  `crawl::PIRACY`).
+- **Identificable**: `User-Agent: AuralisCrawl/<versión> (+https://github.com/AuriaLABS/Auralis-Crawl; contacto)`.
+  El contacto por defecto son las incidencias del repositorio, donde se piden
+  las exclusiones.
+- **Educado**: una petición cada vez por sitio, como mínimo 1 s entre ellas
+  (`--delay` no baja de 1) o el `Crawl-delay` si es mayor, y retroceso ante
+  429 y 503. `--jobs` (16 por defecto) es cuántos sitios a la vez.
+- **Procedencia**: cada respuesta HTML se guarda en WARC 1.1 propio
+  (`HOST-NNNNN.warc.gz`, con `warcinfo`, fecha, URL, cabeceras y sha256 del
+  cuerpo); `batch` y `dedup` lo procesan igual que Common Crawl.
+- **Reanudable**: `sitios.tsv` (sitios conocidos), `HOST.visited`,
+  `HOST.queue` y `HOST.fin` por sitio; al relanzar sigue donde lo dejó. Cada
+  sitio terminado deja una línea en `informe.jsonl` con sus cifras.
 
 Estas reglas siguen las del Código de Buenas Prácticas del AI Act para
 modelos de propósito general (respetar robots.txt y las reservas legibles por
