@@ -307,6 +307,8 @@ pub struct SiteReport {
     /// Respuestas por código HTTP (solo de páginas, no de robots.txt).
     pub http_status: std::collections::BTreeMap<u16, u64>,
     pub queue_left: usize,
+    /// Páginas guardadas del sitio en total, con las de tandas anteriores.
+    pub stored_total: usize,
     /// Se dejó porque las primeras peticiones no dieron ninguna página útil.
     pub gave_up: bool,
     pub warc_files: Vec<String>,
@@ -546,7 +548,17 @@ pub fn crawl_site_into(
             }
         }
     }
-    let resumed = !queue.is_empty() || !seen.is_empty();
+    // Reanudar sin cola (el proceso se cortó antes de guardarla): se
+    // reconstruye con los enlaces de las páginas ya guardadas en los WARC de
+    // este sitio, sin volver a pedirlas.
+    if queue.is_empty() && stored_before > 0 {
+        if let Some(dir) = state {
+            for u in links_from_own_warcs(dir, &stem, &allowed, &seen) {
+                queue.push_back((u, 0));
+            }
+        }
+    }
+    let resumed = !queue.is_empty();
     if !resumed {
         queue.extend(seeds.iter().cloned().map(|u| (u, 0)));
     }
@@ -593,14 +605,18 @@ pub fn crawl_site_into(
             let mut pending: VecDeque<(String, bool)> =
                 maps.into_iter().map(|m| (m, true)).collect();
             let mut found = 0usize;
+            let mut maps_read = 0usize;
             while let Some((m, may_nest)) = pending.pop_front() {
-                if found >= site.max_pages * 2 {
+                // Como mucho 30 ficheros de sitemap: cada uno es una petición
+                // y un índice grande puede tener cientos.
+                if found >= site.max_pages * 2 || maps_read >= 30 {
                     break;
                 }
                 let Ok(mu) = Url::parse(&m) else { continue };
                 if !allowed.contains(&mu.host_str().unwrap_or_default().to_ascii_lowercase()) {
                     continue;
                 }
+                maps_read += 1;
                 let Ok(f) = c.get(&m) else { continue };
                 if f.status != 200 {
                     continue;
@@ -810,6 +826,12 @@ pub fn crawl_site_into(
             if stored % 25 == 0 {
                 progress(&format!("{}: {stored} páginas", site.host));
             }
+            // La cola, cada 50 páginas, para no perderla si se corta.
+            if stored % 50 == 0 {
+                if let Some(qp) = &queue_path {
+                    save_queue(qp, &queue, &seen)?;
+                }
+            }
         } else {
             log(format!("- {key}"))?;
         }
@@ -828,19 +850,85 @@ pub fn crawl_site_into(
     }
 
     // Cola pendiente, para reanudar.
-    let left: Vec<&Url> = queue
-        .iter()
-        .map(|(u, _)| u)
-        .filter(|u| !seen.contains(u.as_str()))
-        .collect();
     if let Some(qp) = &queue_path {
-        let mut qf = fs::File::create(qp)?;
-        for u in &left {
-            writeln!(qf, "{u}")?;
+        save_queue(qp, &queue, &seen)?;
+    }
+    c.report.queue_left = queue
+        .iter()
+        .filter(|(u, _)| !seen.contains(u.as_str()))
+        .count();
+    c.report.stored_total = stored;
+    Ok(c.report)
+}
+
+/// Guarda la cola sin lo ya visto, de forma atómica (.tmp y renombrar).
+fn save_queue(path: &Path, queue: &VecDeque<(Url, u8)>, seen: &HashSet<String>) -> io::Result<()> {
+    let tmp = path.with_extension("queue.tmp");
+    {
+        let mut qf = io::BufWriter::new(fs::File::create(&tmp)?);
+        let mut written = HashSet::new();
+        for (u, _) in queue {
+            if !seen.contains(u.as_str()) && written.insert(u.as_str()) {
+                writeln!(qf, "{u}")?;
+            }
+        }
+        qf.flush()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Enlaces del sitio sin visitar, sacados de las páginas guardadas en sus
+/// WARC (`STEM-NNNNN.warc.gz`).
+fn links_from_own_warcs(
+    dir: &Path,
+    stem: &str,
+    allowed: &HashSet<String>,
+    seen: &HashSet<String>,
+) -> Vec<Url> {
+    let mut out = Vec::new();
+    let mut added = HashSet::new();
+    let prefix = format!("{stem}-");
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(&prefix)
+                    && n.ends_with(".warc.gz")
+                    && n[prefix.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+        .collect();
+    files.sort();
+    for f in files {
+        let Ok(reader) = crate::warc::open(&f) else {
+            continue;
+        };
+        for rec in reader {
+            // Un WARC cortado al final: lo leído vale.
+            let Ok(rec) = rec else { break };
+            if rec.warc_type() != Some("response") {
+                continue;
+            }
+            let (Some(uri), Some(resp)) =
+                (rec.target_uri(), crate::http::Response::parse(&rec.body))
+            else {
+                continue;
+            };
+            let Ok(base) = Url::parse(uri) else { continue };
+            let html = crate::extract::decode(resp.body, resp.charset().as_deref());
+            for l in links(&html, &base) {
+                let h = l.host_str().unwrap_or_default().to_ascii_lowercase();
+                if allowed.contains(&h) && !seen.contains(l.as_str()) && added.insert(l.to_string())
+                {
+                    out.push(l);
+                }
+            }
         }
     }
-    c.report.queue_left = left.len();
-    Ok(c.report)
+    out
 }
 
 /// Rastrea varios sitios, uno por hilo y como mucho `jobs` a la vez.
@@ -1103,18 +1191,26 @@ struct ExploreState {
 /// ¿Se vuelve a intentar un sitio terminado? Sí si no se pudo leer su
 /// robots.txt, o si lo dejó una versión anterior (`.fin` vacío u `ok 0`) sin
 /// guardar ninguna página.
-fn retry_site(mark: &str, visited: &Path) -> bool {
+fn retry_site(mark: &str, visited: &Path) -> Retry {
     let mark = mark.trim();
-    if mark == "sin-acceso" || mark == "ok 0" {
-        return true;
-    }
-    if !mark.is_empty() {
-        return false;
-    }
     let stored = fs::read_to_string(visited)
         .map(|v| v.lines().any(|l| l.starts_with("+ ")))
         .unwrap_or(false);
-    !stored
+    match mark {
+        "sin-acceso" => Retry::FromScratch,
+        // Versiones anteriores: un sitio cortado a medias y reanudado sin
+        // cola acababa enseguida con «vacío» u «ok 0» aunque tuviera páginas.
+        "vacío" | "ok 0" | "" if stored => Retry::Resume,
+        "ok 0" | "" => Retry::FromScratch,
+        _ => Retry::No,
+    }
+}
+
+#[derive(PartialEq)]
+enum Retry {
+    No,
+    Resume,
+    FromScratch,
 }
 
 fn site_line(s: &Site) -> String {
@@ -1203,15 +1299,20 @@ pub fn explore(
         }
         let stem = host_stem(&s.host);
         let fin = out.join(format!("{stem}.fin"));
-        match fs::read_to_string(&fin) {
-            Ok(m) if retry_site(&m, &out.join(format!("{stem}.visited"))) => {
+        match fs::read_to_string(&fin).map(|m| retry_site(&m, &out.join(format!("{stem}.visited"))))
+        {
+            Ok(Retry::FromScratch) => {
                 // Sin acceso la otra vez: se vuelve a intentar desde cero.
                 let _ = fs::remove_file(&fin);
                 let _ = fs::write(out.join(format!("{stem}.visited")), "");
                 let _ = fs::write(out.join(format!("{stem}.queue")), "");
                 st.queue.push_back(s);
             }
-            Ok(_) => st.summary.sites_done += 1,
+            Ok(Retry::Resume) => {
+                let _ = fs::remove_file(&fin);
+                st.queue.push_back(s);
+            }
+            Ok(Retry::No) => st.summary.sites_done += 1,
             Err(_) => st.queue.push_back(s),
         }
     }
@@ -1251,15 +1352,15 @@ pub fn explore(
                 g.active -= 1;
                 match result {
                     Ok(r) => {
-                        let mark = if r.stored == 0 && !r.unreachable_hosts.is_empty() {
+                        let mark = if r.stored_total == 0 && !r.unreachable_hosts.is_empty() {
                             "sin-acceso".to_string()
-                        } else if r.stored == 0 {
+                        } else if r.stored_total == 0 {
                             // Con «ok 0» lo dejaba una versión anterior, que
                             // contaba los sitemaps al decidir abandonar: esos
                             // se reintentan una vez; «vacío» ya no.
                             "vacío".to_string()
                         } else {
-                            format!("ok {}", r.stored)
+                            format!("ok {}", r.stored_total)
                         };
                         let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), mark);
                         g.summary.sites_done += 1;
