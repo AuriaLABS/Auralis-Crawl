@@ -3,6 +3,7 @@
 //!
 //! | Regla | Descarta si |
 //! |---|---|
+//! | `placeholder` | texto de relleno: «lorem ipsum» o 3 palabras de su latín |
 //! | `words` | menos de 50 palabras o más de 100 000 |
 //! | `word_length` | longitud media de palabra fuera de 3–10 |
 //! | `symbols` | más de 0,1 `#` o `…` por palabra |
@@ -86,8 +87,126 @@ pub fn stopwords(lang: &str) -> &'static [&'static str] {
 
 const LANGS: &[&str] = &["es", "en", "pt", "ca", "fr", "it"];
 
+/// Palabras del latín de relleno («lorem ipsum…») que casi no aparecen en
+/// texto real. Tres distintas bastan para tomar la página por una plantilla.
+const LOREM: &[&str] = &[
+    "consectetur",
+    "adipiscing",
+    "adipisicing",
+    "eiusmod",
+    "tempor",
+    "incididunt",
+    "vivamus",
+    "pellentesque",
+    "vestibulum",
+    "curabitur",
+    "fusce",
+    "aenean",
+    "nullam",
+    "phasellus",
+    "maecenas",
+    "praesent",
+    "suspendisse",
+    "mauris",
+    "donec",
+    "proin",
+    "efficitur",
+    "dignissim",
+    "rhoncus",
+    "ullamcorper",
+    "lobortis",
+    "faucibus",
+];
+
+/// ¿Es texto de relleno? «lorem ipsum» en cualquier sitio (la regla de C4), o
+/// al menos 3 palabras distintas de [`LOREM`].
+pub fn is_placeholder(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("lorem ipsum") {
+        return true;
+    }
+    let found: HashSet<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| LOREM.contains(w))
+        .collect();
+    found.len() >= 3
+}
+
+/// Avisos que aparecen dentro de páginas buenas y no son parte del texto:
+/// JavaScript, cookies y derechos reservados, en las lenguas de C2. Cada
+/// patrón son trozos que deben aparecer todos en la línea (en minúsculas), y
+/// cada trozo al principio de una palabra: `activ` encaja con «activa» o
+/// «activez», no con «interactivité».
+const NOTICE: &[&[&str]] = &[
+    &["javascript", "enable"],
+    &["javascript", "activ"],
+    &["javascript", "habilit"],
+    &["javascript", "ative"],
+    &["javascript", "attiva"],
+    &["javascript", "abilita"],
+    &["javascript", "désactivé"],
+    &["javascript", "desactivado"],
+    &["javascript", "disabled"],
+    &["javascript", "is required"],
+    &["we use cookies"],
+    &["uses cookies"],
+    &["usamos cookies"],
+    &["utilizamos cookies"],
+    &["utiliza cookies"],
+    &["utilitza galetes"],
+    &["usa cookies"],
+    &["nous utilisons des cookies"],
+    &["utilise des cookies"],
+    &["utilizziamo i cookie"],
+    &["utilizza cookie"],
+    &["accept", "cookies"],
+    &["aceptar", "cookies"],
+    &["all rights reserved"],
+    &["todos los derechos reservados"],
+    &["todos os direitos reservados"],
+    &["tots els drets reservats"],
+    &["tous droits réservés"],
+    &["tutti i diritti riservati"],
+];
+
+/// ¿Aparece `part` en `s` empezando una palabra?
+fn starts_word(s: &str, part: &str) -> bool {
+    s.match_indices(part).any(|(i, _)| {
+        s[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_alphanumeric())
+    })
+}
+
+/// Quita las líneas cortas (menos de 40 palabras) que son avisos de
+/// [`NOTICE`]. Devuelve el texto limpio y cuántas líneas se quitaron.
+pub fn strip_notices(text: &str) -> (String, usize) {
+    let mut removed = 0;
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            if line.split_whitespace().count() >= 40 {
+                return true;
+            }
+            let lower = line.to_lowercase();
+            let notice = NOTICE
+                .iter()
+                .any(|parts| parts.iter().all(|p| starts_word(&lower, p)));
+            if notice {
+                removed += 1;
+            }
+            !notice
+        })
+        .collect();
+    (kept.join("\n"), removed)
+}
+
 /// `Ok(())` si pasa todas las reglas; si no, el nombre de la primera que falla.
 pub fn check(text: &str, lang: Option<&str>, p: &Params) -> Result<(), &'static str> {
+    if is_placeholder(text) {
+        return Err("placeholder");
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() < p.min_words || words.len() > p.max_words {
         return Err("words");
@@ -189,6 +308,54 @@ mod tests {
     fn prose_passes() {
         assert_eq!(check(PROSA, Some("es"), &Params::default()), Ok(()));
         assert_eq!(check(PROSA, None, &Params::default()), Ok(()));
+    }
+
+    #[test]
+    fn placeholder_text_fails() {
+        let lorem = format!("{PROSA} Lorem ipsum dolor sit amet.");
+        assert_eq!(
+            check(&lorem, Some("es"), &Params::default()),
+            Err("placeholder")
+        );
+        // La plantilla de la prueba real con Common Crawl (lang="es").
+        let plantilla = format!(
+            "{PROSA} Proin ac orci vel dui rhoncus dignissim. Vivamus purus sapien, efficitur at mollis."
+        );
+        assert_eq!(
+            check(&plantilla, Some("es"), &Params::default()),
+            Err("placeholder")
+        );
+        // Una palabra suelta no basta: «tempor» o «Mauris» salen en texto real.
+        let real = format!("{PROSA} El grupo Mauris tocó en el festival.");
+        assert_eq!(check(&real, Some("es"), &Params::default()), Ok(()));
+    }
+
+    #[test]
+    fn notices_are_stripped() {
+        let t = "Texto del artículo con su contenido.\n\
+                 Utilizamos cookies propias y de terceros para mejorar tu experiencia.\n\
+                 Please enable JavaScript to view the comments.\n\
+                 Segundo párrafo del artículo.\n\
+                 © 2026 Diario. Todos los derechos reservados.";
+        let (clean, n) = strip_notices(t);
+        assert_eq!(n, 3);
+        assert_eq!(
+            clean,
+            "Texto del artículo con su contenido.\nSegundo párrafo del artículo."
+        );
+        // «activ» dentro de «interactivité» no cuenta (caso real de Common Crawl).
+        let fr = "Animations et interactivité : utilisation de JavaScript pour les menus.";
+        assert_eq!(strip_notices(fr).1, 0);
+        assert_eq!(
+            strip_notices("Activez JavaScript pour voir les commentaires.").1,
+            1
+        );
+        // Una línea larga que habla de cookies no es un aviso.
+        let largo = format!(
+            "Las galletas, que en inglés se llaman cookies y que usamos cookies como ejemplo, {}",
+            "son un dulce muy antiguo y popular en todo el mundo ".repeat(5)
+        );
+        assert_eq!(strip_notices(&largo).1, 0);
     }
 
     #[test]

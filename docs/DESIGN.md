@@ -183,6 +183,23 @@ mucho un 30 % de líneas repetidas. Las palabras vacías son listas propias,
 cortas, para es, en, pt, ca, fr e it; con lengua detectada se usa la suya y,
 si no, la unión. El informe cuenta los descartes por regla.
 
+**Relleno y avisos.** Antes de las reglas, `strip_notices` quita las
+líneas cortas (menos de 40 palabras) que son avisos: «activa JavaScript»,
+cookies y «todos los derechos reservados», en las seis lenguas de C2. Cada
+trozo del patrón tiene que empezar una palabra, para que `activ` no encaje
+en «interactivité». Después, la regla `placeholder` descarta la página si
+contiene «lorem ipsum» (como C4) o tres palabras distintas del latín de
+relleno (`consectetur`, `vivamus`, `pellentesque`…): así también caen las
+plantillas que no empiezan por «Lorem».
+
+Medido con los 16 116 documentos de los dos primeros WARC de CC-MAIN-2026-30
+(`cargo run --release --example refilter -- *.jsonl`): 67 son relleno, y de
+las 18 que no dicen «lorem ipsum» literalmente, las 18 eran relleno de
+verdad, revisadas a mano. Entre ellas estaba una plantilla con
+`lang="es"` que se había colado en el español. Se quitan 228 líneas de aviso
+en 211 documentos. En una muestra de 25 hubo un falso positivo
+(«interactivité»), que se corrigió con la regla de principio de palabra.
+
 Lo siguiente es un clasificador pequeño, entrenado por nosotros, que
 distinga páginas parecidas a Wikipedia o a los libros de C1 de páginas web
 al azar.

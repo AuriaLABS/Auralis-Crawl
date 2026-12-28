@@ -112,6 +112,8 @@ pub struct Pipeline {
     pub pii: pii::Counts,
     /// Descartes por calidad, por regla.
     pub quality_fails: BTreeMap<&'static str, u64>,
+    /// Líneas de aviso (cookies, JavaScript, derechos) quitadas.
+    pub notices_removed: u64,
     /// Documentos guardados por lengua detectada.
     pub by_lang: BTreeMap<String, u64>,
 }
@@ -130,6 +132,7 @@ impl Pipeline {
             skipped: BTreeMap::new(),
             pii: pii::Counts::default(),
             quality_fails: BTreeMap::new(),
+            notices_removed: 0,
             by_lang: BTreeMap::new(),
         }
     }
@@ -207,6 +210,9 @@ impl Pipeline {
                 // `es-ES` → `es`
                 l.split(['-', '_']).next().unwrap_or(l)
             }));
+        let (clean, notices) = quality::strip_notices(&page.text);
+        page.text = clean;
+        self.notices_removed += notices as u64;
         if let Err(rule) = quality::check(&page.text, lang, &self.cfg.quality) {
             *self.quality_fails.entry(rule).or_default() += 1;
             return Err(Skip::LowQuality);

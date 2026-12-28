@@ -219,6 +219,7 @@ fn cmd_warc(args: &[String]) -> Result<(), String> {
     for (rule, n) in &pipe.quality_fails {
         eprintln!("  calidad {rule}: {n}");
     }
+    eprintln!("líneas de aviso quitadas: {}", pipe.notices_removed);
     let p = &pipe.pii;
     eprintln!(
         "datos personales borrados: {} (correos {}, teléfonos {}, DNI/NIE {}, IBAN {})",
