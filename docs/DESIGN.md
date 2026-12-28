@@ -41,7 +41,7 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Calidad por reglas (Gopher/C4) con palabras vacías por lengua | hecho | `quality` |
 | Deduplicación aproximada MinHash + LSH (16 × 8, umbral 0,8) | hecho, en memoria | `dedup` |
 | Salida JSONL con procedencia y sha256 por documento | hecho | `pipeline` |
-| Identificación de idioma propia, n-gramas de caracteres 1–4 | hecho; falta entrenarla con Wikipedia | `langid` |
+| Identificación de idioma propia, n-gramas de caracteres 1–4, 23 lenguas | hecho; entrenada con Wikipedia | `langid`, `wiki` |
 | Datos personales: correos, teléfonos, DNI/NIE e IBAN válidos | hecho | `pii` |
 | Salida en shards para `auralis dataset build` | hecho | `shards` |
 | Filtro de calidad aprendido | pendiente | — |
@@ -52,56 +52,85 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 ### Identificación de idioma
 
 Sin modelos de terceros: Bayes ingenuo multinomial sobre n-gramas de
-caracteres de 1 a 4, resumidos por hash en 2¹⁸ casillas (un modelo de
-6 lenguas ocupa 6 MB). Se entrena con texto plano de cada lengua:
+caracteres de 1 a 4, resumidos por hash en 2¹⁸ casillas (1 MB por lengua).
+Se entrena con texto de Wikipedia, que `langid fetch-wiki` lee en streaming
+del principio de los índices de CirrusSearch de Wikimedia
+(`dumps.wikimedia.org/other/cirrus_search_index/FECHA/index_name=XXwiki_content/`,
+`json.bz2`, texto plano en el campo `text`): no descarga el volcado entero,
+solo los caracteres que pide.
 
 ```sh
-auralis-crawl langid train --out c2.alid es=es.txt en=en.txt pt=pt.txt ...
-auralis-crawl langid eval c2.alid es=es-test.txt ...   # párrafos separados por línea vacía
-auralis-crawl warc --langid c2.alid --lang es,pt,ca,en,fr,it --out-dir c2 --shards 64 ...
+# Las 6 lenguas de C2, 20 M de caracteres cada una, y 17 más con 5 M
+auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,fr,it
+auralis-crawl langid fetch-wiki --out wikix --train-chars 5000000 --test-chars 500000 \
+    --langs gl,eu,de,nl,pl,ro,sv,da,fi,cs,tr,hu,ru,el,ar,zh,ja
+auralis-crawl langid train --out idioma.alid es=wiki/es.txt ... ja=wikix/ja.txt
+auralis-crawl langid eval idioma.alid es=wiki/es-doc.txt ...     # párrafos
+auralis-crawl warc --langid idioma.alid --lang es,pt,ca,en,fr,it ...
 ```
 
-Cada documento lleva la lengua elegida y su `lang_margin`: la ventaja media
-por n-grama, en nats, sobre la segunda. Por debajo de `--min-lang-margin`
-(0,02 por defecto) se descarta como dudoso.
+`fetch-wiki` deja por lengua `XX.txt` (entrenar), `XX-doc.txt` (primeros 400
+caracteres de los artículos siguientes, para probar) y `XX-short.txt` (una
+frase de 40–150 caracteres de cada uno). Salta los artículos de menos de
+1 000 caracteres (`--min-chars`): son esbozos creados por bots, casi todo
+nombres propios o latín. Con ellos, el sueco (miles de esbozos de especies)
+se quedaba con el latín taxonómico y los esbozos de escarabajos en portugués
+salían como sueco.
 
-**Primera medida** (diciembre de 2026), con Europarl de `nltk_data`: 8
-sesiones por lengua para entrenar (unos 2,3 M de caracteres cada una) y 2 para
-medir. Para el catalán solo había la Declaración Universal de Derechos Humanos
-(5 000 caracteres para entrenar y 27 párrafos para medir).
+Cada documento lleva la lengua elegida, su `lang_margin` (ventaja media por
+n-grama, en nats, sobre la segunda) y su `lang_fit` (ver más abajo).
 
-| Prueba | Exactitud |
-|---|---|
-| Frases de 40–150 caracteres, es/en/pt/fr/it | 10 038/10 041 (99,97 %) |
-| Bloques de 5 frases, es/en/pt/fr/it | 2 387/2 387 (100 %) |
-| Catalán, párrafos de la misma Declaración | 27/27 |
+**Medida** (diciembre de 2026, volcado 20261220, modelo de 23 lenguas, 24 MB).
+Unos 5 000 artículos de prueba por lengua de C2 y unos 1 270 por lengua
+extra, que no se usaron para entrenar:
 
-Con suavizado 0,5 el catalán no ganaba nunca: con tan poco texto sus
-probabilidades quedaban aplanadas. Con 0,05 se reconoce, pero una frase
-política catalana corta («El parlament de Catalunya ha aprovat la llei») sale
-como español: hace falta Wikipedia en catalán. Europarl es además un solo
-registro (debates parlamentarios); la medida que vale es con Wikipedia para
-entrenar y una muestra de FineWeb-2 o HPLT, con sus etiquetas, para medir.
+| Lengua | Frases de 40–150 caracteres | Párrafos de 400 caracteres |
+|---|---|---|
+| es | 97,2 % | 99,3 % |
+| en | 98,1 % | 99,6 % |
+| pt | 97,1 % | 99,5 % |
+| ca | 98,3 % | 99,8 % |
+| fr | 97,8 % | 99,8 % |
+| it | 96,5 % | 99,6 % |
+| gl | 93,7 % | 99,4 % |
+| eu | 92,7 % | 99,5 % |
+| Las 23 | 95,5 % | 99,6 % (52 059 de 52 278) |
+
+En frases cortas los fallos son sobre todo nombres propios y títulos en otra
+lengua (una frase con un título en inglés sale como inglés). El gallego se
+confunde sobre todo con el portugués y el español, como cabe esperar. En
+esa medida, el chino y el japonés salen al 50 % y al 78 % en frases cortas
+por un fallo de la prueba, no del modelo: las frases se cortaban por el
+punto latino y en esas Wikipedias eran trozos en inglés. Ya está corregido
+(«。»). En párrafos dan 98,5 % y 99,8 %.
+
+Antes de Wikipedia, con Europarl (5 lenguas, debates parlamentarios) y la
+Declaración Universal para el catalán, el catalán no era fiable: «El
+parlament de Catalunya ha aprovat la llei» salía como español. Con
+Wikipedia sale como catalán con margen 0,51.
+
+**Lenguas que el modelo no tiene.** El margen solo compara lenguas del
+modelo. Por eso cada documento lleva también `lang_fit`: la log-verosimilitud
+media por n-grama en la lengua elegida más la entropía de esa lengua, que se
+calcula del propio modelo al cargarlo. Vale cerca de 0 para texto de esa
+lengua y baja para otras. Con un modelo de solo las 6 lenguas de C2 no
+basta: con `--min-lang-fit -1.25` pasaban el 87 % de los párrafos en alemán
+y el 96 % de los neerlandeses. La defensa principal es que el modelo tenga
+muchas lenguas: así el alemán sale como `de` y `--lang` lo quita.
+
+Con el modelo de 23 lenguas y la Declaración Universal en 10 lenguas que no
+tiene (estonio, letón, lituano, eslovaco, esloveno, croata, indonesio,
+suajili, islandés, albanés), casi todo sale como la lengua más cercana que
+sí tiene (eslovaco, esloveno y croata como checo; estonio y lituano como
+finés; islandés como danés): solo 4 de 516 párrafos (0,8 %) pasarían como
+lengua de C2 con `--lang es,pt,ca,en,fr,it`. Con `--min-lang-fit -1.25` se
+aceptan del 99,5 % al 99,9 % de los párrafos de las lenguas de C2 y del
+gallego. Para Auralis multilingüe, el siguiente paso es añadir más lenguas
+al modelo: `fetch-wiki` sirve para cualquier Wikipedia.
 
 Un texto mezclado da una lengua con buen margen (la mayoritaria): el margen
 mide duda entre lenguas, no mezcla. Detectar mezclas por párrafo es trabajo
 pendiente.
-
-**Lenguas que el modelo no tiene.** El margen solo compara lenguas del
-modelo: con el de Europarl, las páginas en alemán salían como inglés con buen
-margen. Por eso cada documento lleva también `lang_fit`: la log-verosimilitud
-media por n-grama en la lengua elegida más la entropía de esa lengua, que se
-calcula del propio modelo al cargarlo. Vale cerca de 0 para texto de esa
-lengua y es muy negativo para otras. Con las páginas de trafilatura:
-
-| | Mínimo | Mediana | Máximo |
-|---|---|---|---|
-| es, en, fr, pt, it (227 páginas) | −1,05 | −0,41 | −0,04 |
-| alemán, polaco y demás (342 páginas) | −3,30 | −1,98 | −0,34 |
-
-Con `--min-lang-fit -1.25`, el valor por defecto, se aceptan las 227 y se
-rechazan 336 de las 342. El umbral está elegido con estas mismas páginas: hay
-que revisarlo con el modelo definitivo y otra muestra.
 
 ### Datos personales
 
