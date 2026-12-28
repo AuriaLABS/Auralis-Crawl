@@ -48,6 +48,10 @@ uso:
       no baja de 1) entre peticiones a un mismo sitio. Con --langid y --lang
       solo guarda, y solo sigue, las páginas de esas lenguas. Al relanzar
       sigue donde lo dejó.
+  auralis-crawl estado DIR
+      Resumen de un directorio de rastreo (páginas, tamaño, sitios, lenguas y
+      por qué hay sitios sin páginas). crawl lo escribe además en
+      DIR/estado.txt cada minuto.
   auralis-crawl pairs --out PARES.jsonl[.gz] [--langid MODELO.alid --lang es,...]
                       [--list RUTAS] WARC...
       Pares imagen-texto (alt o figcaption) de las páginas HTML, para la etapa
@@ -89,6 +93,7 @@ fn main() -> ExitCode {
         Some("dedup") => cmd_dedup(&args[1..]),
         Some("crawl") => cmd_crawl(&args[1..]),
         Some("pairs") => cmd_pairs(&args[1..]),
+        Some("estado") => cmd_estado(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -575,6 +580,14 @@ fn cmd_crawl(args: &[String]) -> Result<(), String> {
         summary.pages_stored,
         start.elapsed().as_secs_f64() / 60.0
     );
+    Ok(())
+}
+
+fn cmd_estado(args: &[String]) -> Result<(), String> {
+    let dir = args.first().ok_or("uso: auralis-crawl estado DIR")?;
+    let s = auralis_crawl::status::summarize(std::path::Path::new(dir))
+        .map_err(|e| format!("{dir}: {e}"))?;
+    print!("{}", auralis_crawl::status::render(&s, None));
     Ok(())
 }
 
