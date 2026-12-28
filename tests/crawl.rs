@@ -67,7 +67,14 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
             l2.lock().unwrap().push(path.clone());
             let html = "text/html; charset=utf-8";
             let (status, ctype, extra, body): (&str, &str, String, String) = match path.as_str() {
+                // RFC 9309: el robots.txt se sigue aunque redirija.
                 "/robots.txt" => (
+                    "301 Moved Permanently",
+                    "text/plain",
+                    format!("Location: {b2}/robots-real.txt\r\n"),
+                    String::new(),
+                ),
+                "/robots-real.txt" => (
                     "200 OK",
                     "text/plain",
                     String::new(),
@@ -213,6 +220,10 @@ fn crawls_a_site_with_all_rules() {
     assert_eq!(informe.lines().count(), 1);
     assert!(informe.contains("\"ai_opt_out\":1"), "{informe}");
     assert!(informe.contains("\"other_lang\":1"), "{informe}");
+    assert!(informe.contains("\"unreachable_hosts\":[]"), "{informe}");
+    let fin =
+        std::fs::read_to_string(out.join(format!("{}.fin", crawl::host_stem(&site.host)))).unwrap();
+    assert_eq!(fin, "ok 4");
 
     // Relanzar no vuelve a pedir nada: el sitio está terminado.
     let before = log.lock().unwrap().len();
