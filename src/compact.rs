@@ -7,7 +7,8 @@
 //! `data-*`, `srcset`, `aria-*` salvo `aria-hidden`…) y espacios repetidos
 //! fuera de `pre` y `textarea`. Se conservan las etiquetas, `class`, `id`,
 //! `role`, `hidden`, `aria-hidden`, `href`, `rel`, `lang` y los `<meta>`, que
-//! usan el contenido principal, el idioma y las reservas `noai`.
+//! usan el contenido principal, el idioma y las reservas `noai`, y de las
+//! imágenes `src`, `alt`, `width` y `height`, para sacar pares imagen-texto.
 //!
 //! Con 1895 páginas reales de 12 sitios (diciembre de 2026) el HTML baja de
 //! 97,9 KB a 41,3 KB por página, y ya en gzip de 22,4 KB a 9,7 KB: un 57 %
@@ -43,8 +44,6 @@ fn drop_attr(name: &[u8]) -> bool {
             b"style"
                 | b"srcset"
                 | b"sizes"
-                | b"width"
-                | b"height"
                 | b"loading"
                 | b"decoding"
                 | b"tabindex"

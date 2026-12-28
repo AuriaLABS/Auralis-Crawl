@@ -48,6 +48,12 @@ uso:
       no baja de 1) entre peticiones a un mismo sitio. Con --langid y --lang
       solo guarda, y solo sigue, las páginas de esas lenguas. Al relanzar
       sigue donde lo dejó.
+  auralis-crawl pairs --out PARES.jsonl[.gz] [--langid MODELO.alid --lang es,...]
+                      [--list RUTAS] WARC...
+      Pares imagen-texto (alt o figcaption) de las páginas HTML, para la etapa
+      multimodal. No descarga imágenes: deja la URL de la imagen, el texto, la
+      página y su licencia (rel=license). Respeta noai, noimageai y TDM, quita
+      iconos, textos vacíos y repetidos, y borra datos personales.
   auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan.
@@ -82,6 +88,7 @@ fn main() -> ExitCode {
         Some("batch") => cmd_batch(&args[1..]),
         Some("dedup") => cmd_dedup(&args[1..]),
         Some("crawl") => cmd_crawl(&args[1..]),
+        Some("pairs") => cmd_pairs(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -567,6 +574,76 @@ fn cmd_crawl(args: &[String]) -> Result<(), String> {
         summary.sites_known,
         summary.pages_stored,
         start.elapsed().as_secs_f64() / 60.0
+    );
+    Ok(())
+}
+
+fn cmd_pairs(args: &[String]) -> Result<(), String> {
+    use auralis_crawl::pairs;
+    let mut out: Option<String> = None;
+    let mut pcfg = Config::default();
+    let mut model_path: Option<String> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => out = Some(need(&mut it, a)?.clone()),
+            "--list" => {
+                let l = need(&mut it, a)?;
+                let text = std::fs::read_to_string(l).map_err(|e| format!("{l}: {e}"))?;
+                inputs.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                        .map(PathBuf::from),
+                );
+            }
+            s if pipeline_opt(s, &mut it, &mut pcfg, &mut model_path)? => {}
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => inputs.push(PathBuf::from(s)),
+        }
+    }
+    let out = out.ok_or("falta --out")?;
+    if inputs.is_empty() {
+        return Err(format!("no hay WARC\n{USAGE}"));
+    }
+    let model = model_for(&pcfg, model_path.as_deref())?;
+    let mut ex = pairs::Extractor::new(pairs::Config {
+        model,
+        langs: pcfg.langs.clone(),
+        ..pairs::Config::default()
+    });
+    let file = File::create(&out).map_err(|e| format!("{out}: {e}"))?;
+    let mut w: Box<dyn Write> = if out.ends_with(".gz") {
+        Box::new(flate2::write::GzEncoder::new(
+            BufWriter::new(file),
+            flate2::Compression::best(),
+        ))
+    } else {
+        Box::new(BufWriter::new(file))
+    };
+    for f in &inputs {
+        let reader = warc::open(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        for rec in reader {
+            let rec = match rec {
+                Ok(r) => r,
+                // Un WARC cortado al final (rastreo interrumpido): lo leído vale.
+                Err(e) => {
+                    eprintln!("{}: {e}", f.display());
+                    break;
+                }
+            };
+            for p in ex.record(&rec) {
+                let line = serde_json::to_string(&p).map_err(|e| e.to_string())?;
+                writeln!(w, "{line}").map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&ex.report).map_err(|e| e.to_string())?
     );
     Ok(())
 }
