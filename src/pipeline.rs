@@ -72,6 +72,9 @@ pub enum Skip {
     /// Lengua no pedida, que el modelo no tiene o detección demasiado dudosa.
     Language,
     NearDuplicate,
+    /// Un fallo interno con este registro (pánico capturado). Es un error
+    /// nuestro: el informe lo cuenta para poder buscarlo.
+    InternalError,
 }
 
 /// Documento resultante, una línea JSONL por documento.
@@ -131,8 +134,12 @@ impl Pipeline {
         }
     }
 
+    /// Procesa un registro. Si algo entra en pánico con un registro raro, ese
+    /// registro se descarta como `InternalError` y el resto del WARC sigue.
     pub fn process(&mut self, rec: &Record, warc_file: &str) -> Result<Doc, Skip> {
-        let out = self.inner(rec, warc_file);
+        let out =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner(rec, warc_file)))
+                .unwrap_or(Err(Skip::InternalError));
         match &out {
             Ok(_) => self.kept += 1,
             Err(s) => *self.skipped.entry(*s).or_default() += 1,

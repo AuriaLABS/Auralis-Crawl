@@ -72,6 +72,24 @@ pub fn open(path: &Path) -> io::Result<WarcReader<Box<dyn BufRead>>> {
     Ok(WarcReader::new(inner))
 }
 
+/// Abre un WARC por HTTP, en streaming y reanudable ([`crate::remote`]).
+/// Se descomprime al vuelo si la URL termina en `.gz`.
+pub fn open_url(
+    url: &str,
+    fetcher: std::sync::Arc<crate::remote::Fetcher>,
+) -> WarcReader<Box<dyn BufRead>> {
+    let r = crate::remote::ResumableReader::new(fetcher, url);
+    let inner: Box<dyn BufRead> = if url.ends_with(".gz") {
+        Box::new(BufReader::with_capacity(
+            1 << 20,
+            MultiGzDecoder::new(BufReader::with_capacity(1 << 20, r)),
+        ))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, r))
+    };
+    WarcReader::new(inner)
+}
+
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
