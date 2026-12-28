@@ -493,7 +493,13 @@ pub fn html_blocks(src: &str) -> (Page, Vec<Block>) {
             }
             "meta" => meta(&attrs(tag), &mut page),
             "title" => {
-                let lower = src[i..src.len().min(i + 4096)].to_ascii_lowercase();
+                // Cortar en un límite de carácter: 4096 bytes más allá puede
+                // caer en medio de una letra de varios bytes.
+                let mut end = src.len().min(i + 4096);
+                while !src.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let lower = src[i..end].to_ascii_lowercase();
                 if let Some(p) = lower.find("</title>") {
                     title.push_str(&src[i..i + p]);
                     i += p + "</title>".len();
@@ -644,6 +650,19 @@ mod tests {
         );
         assert_eq!(blocks.len(), 1);
         assert!(!blocks[0].boilerplate);
+    }
+
+    #[test]
+    fn long_title_cut_inside_multibyte_char() {
+        // Antes: pánico al cortar la búsqueda de </title> a 4096 bytes, en
+        // medio de una «í». Pasó con un WARC real de Common Crawl.
+        for pad in 0..4 {
+            let body = format!("{}{}", "a".repeat(4090 + pad), "í".repeat(10));
+            let (page, _) = html_blocks(&format!("<html><title>{body}"));
+            assert!(page.title.is_none());
+            let (page, _) = html_blocks(&format!("<title>Título</title><p>{body}</p>"));
+            assert_eq!(page.title.as_deref(), Some("Título"));
+        }
     }
 
     #[test]
