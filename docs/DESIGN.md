@@ -27,7 +27,8 @@ Por eso:
 
 ```
 WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/TDM
-          ─► extracción de texto ─► idioma ─► calidad ─► dedup ─► JSONL
+          ─► extracción de texto ─► calidad ─► idioma ─► datos personales
+          ─► dedup ─► JSONL y/o shards de Auralis
 ```
 
 | Paso | Estado | Módulo |
@@ -39,20 +40,67 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Filtros: longitud mínima, proporción de letras, líneas repetidas | hecho | `pipeline` |
 | Deduplicación aproximada MinHash + LSH (16 × 8, umbral 0,8) | hecho, en memoria | `dedup` |
 | Salida JSONL con procedencia y sha256 por documento | hecho | `pipeline` |
-| Identificación de idioma | **pendiente** | — |
+| Identificación de idioma propia, n-gramas de caracteres 1–4 | hecho; falta entrenarla con Wikipedia | `langid` |
+| Datos personales: correos, teléfonos, DNI/NIE e IBAN válidos | hecho | `pii` |
+| Salida en shards para `auralis dataset build` | hecho | `shards` |
 | Contenido principal (quitar menús, pies, publicidad) | pendiente | — |
 | Filtro de calidad aprendido | pendiente | — |
-| Datos personales (correos, teléfonos, DNI/NIE) | pendiente | — |
 | Deduplicación distribuida entre corpus y máquinas | pendiente | — |
-| Salida en shards para `auralis dataset build` | pendiente | — |
 
 ### Identificación de idioma
 
-Sin modelos de terceros: un clasificador propio de n-gramas de caracteres
-(1–4) con Bayes ingenuo o regresión logística, entrenado con Wikipedia de cada
-lengua (CC BY-SA, ya en el corpus de C2). Lenguas de C2 primero: español,
-inglés, portugués, catalán, francés e italiano. Se mide contra el `lang`
-declarado y contra las etiquetas de FineWeb-2 en una muestra.
+Sin modelos de terceros: Bayes ingenuo multinomial sobre n-gramas de
+caracteres de 1 a 4, resumidos por hash en 2¹⁸ casillas (un modelo de
+6 lenguas ocupa 6 MB). Se entrena con texto plano de cada lengua:
+
+```sh
+auralis-crawl langid train --out c2.alid es=es.txt en=en.txt pt=pt.txt ...
+auralis-crawl langid eval c2.alid es=es-test.txt ...   # párrafos separados por línea vacía
+auralis-crawl warc --langid c2.alid --lang es,pt,ca,en,fr,it --out-dir c2 --shards 64 ...
+```
+
+Cada documento lleva la lengua elegida y su `lang_margin`: la ventaja media
+por n-grama, en nats, sobre la segunda. Por debajo de `--min-lang-margin`
+(0,02 por defecto) se descarta como dudoso.
+
+**Primera medida** (diciembre de 2026), con Europarl de `nltk_data`: 8
+sesiones por lengua para entrenar (unos 2,3 M de caracteres cada una) y 2 para
+medir. Para el catalán solo había la Declaración Universal de Derechos Humanos
+(5 000 caracteres para entrenar y 27 párrafos para medir).
+
+| Prueba | Exactitud |
+|---|---|
+| Frases de 40–150 caracteres, es/en/pt/fr/it | 10 038/10 041 (99,97 %) |
+| Bloques de 5 frases, es/en/pt/fr/it | 2 387/2 387 (100 %) |
+| Catalán, párrafos de la misma Declaración | 27/27 |
+
+Con suavizado 0,5 el catalán no ganaba nunca: con tan poco texto sus
+probabilidades quedaban aplanadas. Con 0,05 se reconoce, pero una frase
+política catalana corta («El parlament de Catalunya ha aprovat la llei») sale
+como español: hace falta Wikipedia en catalán. Europarl es además un solo
+registro (debates parlamentarios); la medida que vale es con Wikipedia para
+entrenar y una muestra de FineWeb-2 o HPLT, con sus etiquetas, para medir.
+
+Un texto mezclado da una lengua con buen margen (la mayoritaria): el margen
+mide duda entre lenguas, no mezcla. Detectar mezclas por párrafo es trabajo
+pendiente.
+
+### Datos personales
+
+`pii` sustituye por marcas (`<EMAIL>`, `<TELEFONO>`, `<DNI>`, `<IBAN>`):
+correos; teléfonos españoles (9 cifras que empiezan por 6–9, con o sin
+`+34`, separadas por espacio o guion) e internacionales con `+`; DNI y NIE
+solo si la letra de control es válida, e IBAN solo si pasa el mod 97. Los
+puntos no cuentan como separador de teléfono porque en español marcan los
+miles. Nombres de personas y direcciones postales quedan sin tratar.
+
+### Shards
+
+`--out-dir DIR --shards N` escribe `NNNN.txt` en el formato de
+`scripts/fetch_c2_corpus.py` (un párrafo por línea, documentos separados por
+una línea vacía) y `shards.tsv` con bytes, sha256 y documentos de cada uno. El
+shard lo deciden los 4 primeros bytes del sha256 del texto, así que no
+depende del orden de entrada. Probado con `auralis dataset build`.
 
 ### Calidad
 
