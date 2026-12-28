@@ -45,7 +45,8 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Datos personales: correos, teléfonos, DNI/NIE e IBAN válidos | hecho | `pii` |
 | Salida en shards para `auralis dataset build` | hecho | `shards` |
 | Filtro de calidad aprendido | pendiente | — |
-| Deduplicación distribuida entre corpus y máquinas | pendiente | — |
+| Muchos WARC en paralelo, reanudable y repartible entre máquinas | hecho | `batch` |
+| Deduplicación global por bandas entre ficheros, directorios y máquinas | hecho; una máquina hasta ~4 000 M de documentos | `globaldedup` |
 
 ### Identificación de idioma
 
@@ -109,6 +110,12 @@ correos; teléfonos españoles (9 cifras que empiezan por 6–9, con o sin
 solo si la letra de control es válida, e IBAN solo si pasa el mod 97. Los
 puntos no cuentan como separador de teléfono porque en español marcan los
 miles. Nombres de personas y direcciones postales quedan sin tratar.
+
+Las regex usan límites de palabra ASCII (`(?-u:\b)`): con `\b` Unicode el
+crate `regex` no puede usar su motor rápido en texto que no es ASCII, que es
+casi todo el español. Además, un texto sin `@` ni al menos 7 cifras no pasa
+por ninguna regex. Con las páginas de trafilatura el borrado es el mismo byte
+a byte y el pipeline completo pasa de 2,15 s a 1,58 s.
 
 ### Shards
 
@@ -179,21 +186,57 @@ Lo siguiente es un clasificador pequeño, entrenado por nosotros, que
 distinga páginas parecidas a Wikipedia o a los libros de C1 de páginas web
 al azar.
 
-### Deduplicación a escala
+### A escala: `batch` y `dedup`
 
-El índice actual vive en memoria y sirve para un fichero o unos pocos. Para
-corpus de cientos de GB:
+Un volcado de Common Crawl son unos 90 000 WARC. El flujo para la red de
+máquinas de confianza ([ADR 0003](https://github.com/AuriaLABS/Auralis/blob/main/docs/adr/0003-trusted-network.md)):
 
-1. Cada máquina calcula las firmas MinHash de sus WARC y las escribe con el
-   id del documento.
-2. Las claves de banda se reparten por hash entre las máquinas de la red de
-   confianza (la de [ADR 0003](https://github.com/AuriaLABS/Auralis/blob/main/docs/adr/0003-trusted-network.md)).
-3. Cada máquina forma los grupos de duplicados de sus claves; la unión de
-   grupos (union-find) decide qué documento se queda: el de la fuente con más
-   prioridad y, dentro de ella, el primero por orden fijo.
+```sh
+# En cada máquina k de N, con la misma lista de rutas:
+auralis-crawl batch --list warc.paths --worker k/N --jobs 16 \
+    --langid c2.alid --lang es,pt,ca,en,fr,it --work-dir trabajo-k
 
-Así la misma deduplicación sirve para mezclar FineWeb-2, HPLT, FinePDFs y lo
-que procesemos nosotros sin repetir texto.
+# Después, en una máquina con los directorios de todas:
+auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 ...
+```
+
+**`batch`** deja por cada WARC un `.jsonl` con los documentos, un `.sig` con
+sus 16 claves de banda MinHash, ordenadas por banda, y un `.done` con el
+informe del fichero. Se escriben como `.tmp` y se renombran al terminar, con
+el `.done` el último: al relanzar se saltan los terminados y un corte no deja
+nada a medias. La salida de un WARC solo depende de él, así que es la misma
+byte a byte con 1 hilo o con muchos, y en una máquina o repartida.
+`--worker k/N` toma los WARC `k`, `k+N`, `k+2N`… de la lista: cada máquina
+sabe qué le toca sin coordinarse.
+
+**`dedup`** numera todos los documentos en un orden fijo (directorios en el
+orden dado y, dentro, ficheros por nombre), lee las claves banda a banda y
+une con union-find los que comparten alguna. De cada grupo se queda el
+primero, así que el orden de los directorios es la prioridad: si se pasa
+primero el de Wikipedia y después el de la web, entre dos copias se queda la
+de Wikipedia. En memoria solo hay la tabla de una banda: unos 30 bytes por
+documento, así que 16 GB dan para unos 400 M de documentos. Como en FineWeb,
+compartir una banda basta para contar como duplicado, sin comparar las firmas
+completas.
+
+**Medida** con las 1 018 páginas de trafilatura repartidas en 8 WARC (150 MB
+sin comprimir) y 100 de ellas copiadas con otra URL en otro fichero:
+
+| | Resultado |
+|---|---|
+| 1 hilo / 2 hilos | 2,0 s / 1,0 s, salida idéntica byte a byte |
+| Relanzar | los 8 WARC se saltan |
+| Cortado con `kill -9` y relanzado | mismos ficheros que sin cortar |
+| `--worker 0/2` y `1/2` en dos directorios | 8 WARC en total, mismos textos tras `dedup` |
+| `dedup` | 945 documentos, se quedan 869: los mismos que con la deduplicación en memoria de `warc` |
+
+Unos 75 MB por segundo y por núcleo sin modelo de idioma. Un WARC de Common
+Crawl (≈ 1 GB comprimido, ≈ 4–5 GB de registros) tardaría así alrededor de
+un minuto por núcleo: unas 1 500 horas de núcleo por volcado.
+
+Para pasar de unos 400 M de documentos hay que repartir también `dedup`:
+cada máquina se queda con las claves cuyo hash le toca y después se unen los
+grupos. Es el siguiente paso cuando haga falta.
 
 ## Pieza 2: rastreador dirigido
 

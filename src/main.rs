@@ -1,7 +1,9 @@
 //! CLI de Auralis-Crawl. `auralis-crawl --help` da el uso.
 
+use auralis_crawl::batch;
 use auralis_crawl::content;
 use auralis_crawl::extract;
+use auralis_crawl::globaldedup;
 use auralis_crawl::langid::{self, Model, Trainer};
 use auralis_crawl::pipeline::{Config, Pipeline};
 use auralis_crawl::robots::Robots;
@@ -12,6 +14,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const USAGE: &str = "\
 uso:
@@ -23,6 +26,16 @@ uso:
       --out escribe un JSONL con la procedencia de cada documento; --out-dir,
       N shards de texto en el formato de Auralis con su shards.tsv. El informe
       sale por stderr.
+
+  auralis-crawl batch --work-dir DIR [--jobs N] [--list RUTAS.txt] [--worker I/N]
+                      [opciones del pipeline de warc] [WARC...]
+      Procesa muchos WARC en paralelo. Por cada uno deja en DIR un .jsonl, un
+      .sig (claves MinHash) y un .done; al relanzar salta los terminados.
+      --list lee las rutas de un fichero (una por línea); --worker I/N toma la
+      parte I (desde 0) de N, para repartir la lista entre máquinas.
+  auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] WORKDIR...
+      Deduplicación global de uno o varios directorios de batch, por este
+      orden de prioridad. Escribe los documentos que se quedan.
 
   auralis-crawl langid train --out MODELO.alid [--buckets N] LENGUA=FICHERO...
       Entrena el detector de idioma con texto plano de cada lengua.
@@ -45,6 +58,8 @@ fn main() -> ExitCode {
         Some("langid") => cmd_langid(&args[1..]),
         Some("robots") => cmd_robots(&args[1..]),
         Some("html") => cmd_html(&args[1..]),
+        Some("batch") => cmd_batch(&args[1..]),
+        Some("dedup") => cmd_dedup(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -74,6 +89,50 @@ fn load_model(path: &str) -> Result<Model, String> {
     Model::load(&mut BufReader::new(f)).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Opciones del pipeline comunes a `warc` y `batch`. Devuelve `true` si `a`
+/// era una de ellas.
+fn pipeline_opt<'a>(
+    a: &str,
+    it: &mut impl Iterator<Item = &'a String>,
+    cfg: &mut Config,
+    model_path: &mut Option<String>,
+) -> Result<bool, String> {
+    match a {
+        "--langid" => *model_path = Some(need(it, a)?.clone()),
+        "--lang" => {
+            cfg.langs = need(it, a)?
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+        "--min-lang-margin" => cfg.min_lang_margin = num(need(it, a)?, a)?,
+        "--min-lang-fit" => cfg.min_lang_fit = num(need(it, a)?, a)?,
+        "--min-chars" => cfg.min_chars = num(need(it, a)?, a)?,
+        "--no-main-content" => cfg.main_content = None,
+        "--no-pii" => cfg.redact_pii = false,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Carga el modelo de idioma y comprueba que conoce las lenguas pedidas.
+fn model_for(cfg: &Config, model_path: Option<&str>) -> Result<Option<Arc<Model>>, String> {
+    if !cfg.langs.is_empty() && model_path.is_none() {
+        return Err("--lang necesita --langid MODELO".into());
+    }
+    let model = model_path.map(load_model).transpose()?.map(Arc::new);
+    if let Some(m) = &model {
+        if let Some(l) = cfg.langs.iter().find(|l| !m.langs().contains(l)) {
+            return Err(format!(
+                "el modelo no conoce la lengua {l}; tiene {:?}",
+                m.langs()
+            ));
+        }
+    }
+    Ok(model)
+}
+
 fn cmd_warc(args: &[String]) -> Result<(), String> {
     let mut cfg = Config::default();
     let mut out: Option<PathBuf> = None;
@@ -87,20 +146,8 @@ fn cmd_warc(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(need(&mut it, a)?.into()),
             "--out-dir" => out_dir = Some(need(&mut it, a)?.into()),
             "--shards" => shards = Some(num(need(&mut it, a)?, a)?),
-            "--langid" => model_path = Some(need(&mut it, a)?.clone()),
-            "--lang" => {
-                cfg.langs = need(&mut it, a)?
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            }
-            "--min-lang-margin" => cfg.min_lang_margin = num(need(&mut it, a)?, a)?,
-            "--min-lang-fit" => cfg.min_lang_fit = num(need(&mut it, a)?, a)?,
-            "--min-chars" => cfg.min_chars = num(need(&mut it, a)?, a)?,
             "--no-dedup" => cfg.dedup = None,
-            "--no-main-content" => cfg.main_content = None,
-            "--no-pii" => cfg.redact_pii = false,
+            s if pipeline_opt(s, &mut it, &mut cfg, &mut model_path)? => {}
             s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
             s => inputs.push(PathBuf::from(s)),
         }
@@ -111,22 +158,10 @@ fn cmd_warc(args: &[String]) -> Result<(), String> {
     if out_dir.is_some() != shards.is_some() {
         return Err("--out-dir y --shards van juntos".into());
     }
-    if !cfg.langs.is_empty() && model_path.is_none() {
-        return Err("--lang necesita --langid MODELO".into());
-    }
     if inputs.is_empty() {
         return Err(format!("falta al menos un WARC\n{USAGE}"));
     }
-
-    let model = model_path.as_deref().map(load_model).transpose()?;
-    if let Some(m) = &model {
-        if let Some(l) = cfg.langs.iter().find(|l| !m.langs().contains(l)) {
-            return Err(format!(
-                "el modelo no conoce la lengua {l}; tiene {:?}",
-                m.langs()
-            ));
-        }
-    }
+    let model = model_for(&cfg, model_path.as_deref())?;
     let mut jsonl = match &out {
         Some(p) => Some(BufWriter::new(
             File::create(p).map_err(|e| format!("{}: {e}", p.display()))?,
@@ -291,6 +326,120 @@ fn cmd_langid(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.to_string()),
     }
+}
+
+fn cmd_batch(args: &[String]) -> Result<(), String> {
+    let mut cfg = Config::default();
+    let mut model_path: Option<String> = None;
+    let mut work: Option<PathBuf> = None;
+    let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut list: Option<String> = None;
+    let mut worker: Option<(usize, usize)> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--work-dir" => work = Some(need(&mut it, a)?.into()),
+            "--jobs" => jobs = num(need(&mut it, a)?, a)?,
+            "--list" => list = Some(need(&mut it, a)?.clone()),
+            "--worker" => {
+                let v = need(&mut it, a)?;
+                let (i, n) = v
+                    .split_once('/')
+                    .ok_or("--worker es I/N, por ejemplo 0/4")?;
+                let (i, n): (usize, usize) = (num(i, a)?, num(n, a)?);
+                if n == 0 || i >= n {
+                    return Err(format!("--worker {v}: hace falta 0 <= I < N"));
+                }
+                worker = Some((i, n));
+            }
+            s if pipeline_opt(s, &mut it, &mut cfg, &mut model_path)? => {}
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => inputs.push(PathBuf::from(s)),
+        }
+    }
+    let work = work.ok_or("falta --work-dir")?;
+    if let Some(l) = &list {
+        let text = std::fs::read_to_string(l).map_err(|e| format!("{l}: {e}"))?;
+        inputs.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .map(PathBuf::from),
+        );
+    }
+    if let Some((i, n)) = worker {
+        inputs = batch::worker_slice(&inputs, i, n);
+    }
+    if inputs.is_empty() {
+        return Err(format!("no hay WARC que procesar\n{USAGE}"));
+    }
+    let model = model_for(&cfg, model_path.as_deref())?;
+    let start = std::time::Instant::now();
+    let r = batch::run(&inputs, &work, jobs, &cfg, model, |m| eprintln!("{m}"))
+        .map_err(|e| e.to_string())?;
+    let kept: u64 = r.processed.iter().map(|f| f.kept).sum();
+    let records: u64 = r.processed.iter().map(|f| f.records).sum();
+    eprintln!(
+        "WARC: {} ya hechos, {} procesados ahora, {} con error",
+        r.done_before,
+        r.processed.len(),
+        r.failed.len()
+    );
+    eprintln!(
+        "registros: {records}, guardados: {kept}, en {:.1} s con {jobs} hilos",
+        start.elapsed().as_secs_f64()
+    );
+    if !r.failed.is_empty() {
+        for (f, e) in &r.failed {
+            eprintln!("  error {f}: {e}");
+        }
+        return Err(format!(
+            "{} WARC con error; relanza para reintentarlos",
+            r.failed.len()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_dedup(args: &[String]) -> Result<(), String> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut shards: Option<usize> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out-dir" => out_dir = Some(need(&mut it, a)?.into()),
+            "--shards" => shards = Some(num(need(&mut it, a)?, a)?),
+            "--out" => out = Some(need(&mut it, a)?.into()),
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => dirs.push(PathBuf::from(s)),
+        }
+    }
+    if out_dir.is_some() != shards.is_some() {
+        return Err("--out-dir y --shards van juntos".into());
+    }
+    if out_dir.is_none() && out.is_none() {
+        return Err(format!("falta --out-dir/--shards o --out\n{USAGE}"));
+    }
+    if dirs.is_empty() {
+        return Err(format!("falta al menos un directorio de batch\n{USAGE}"));
+    }
+    let shard_arg = match (&out_dir, shards) {
+        (Some(d), Some(n)) => Some((d.as_path(), n)),
+        _ => None,
+    };
+    let r = globaldedup::run(&dirs, shard_arg, out.as_deref()).map_err(|e| e.to_string())?;
+    eprintln!(
+        "ficheros: {}, documentos: {}, se quedan: {}, duplicados quitados: {} ({:.1} %)",
+        r.files,
+        r.docs,
+        r.kept,
+        r.removed,
+        100.0 * r.removed as f64 / r.docs.max(1) as f64
+    );
+    Ok(())
 }
 
 fn cmd_html(args: &[String]) -> Result<(), String> {

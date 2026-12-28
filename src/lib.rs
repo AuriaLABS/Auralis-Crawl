@@ -11,12 +11,16 @@
 //! - [`pii`]: borrado de correos, teléfonos, DNI/NIE e IBAN.
 //! - [`shards`]: salida en el formato de los corpus de Auralis.
 //! - [`pipeline`]: de un registro WARC a un documento con procedencia.
+//! - [`batch`]: muchos WARC en paralelo, reanudable y repartible entre máquinas.
+//! - [`globaldedup`]: deduplicación global por bandas de lo que deja `batch`.
 //!
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
 
+pub mod batch;
 pub mod content;
 pub mod dedup;
 pub mod extract;
+pub mod globaldedup;
 pub mod http;
 pub mod langid;
 pub mod pii;

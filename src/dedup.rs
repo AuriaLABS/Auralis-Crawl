@@ -81,6 +81,23 @@ pub fn similarity(a: &[u64], b: &[u64]) -> f64 {
     same as f64 / a.len().max(1) as f64
 }
 
+/// Una clave por banda: los documentos que comparten la clave de alguna banda
+/// son candidatos a duplicado.
+pub fn band_keys(text: &str, p: &Params) -> Vec<u64> {
+    band_keys_of(&signature(text, p), p)
+}
+
+fn band_keys_of(sig: &[u64], p: &Params) -> Vec<u64> {
+    let r = p.rows;
+    (0..p.bands)
+        .map(|b| {
+            sig[b * r..(b + 1) * r]
+                .iter()
+                .fold(b as u64, |acc, &v| mix(acc ^ v))
+        })
+        .collect()
+}
+
 /// Índice incremental: `insert` devuelve el id del documento ya visto del que
 /// este es casi un duplicado, o lo guarda y devuelve `None`.
 pub struct Index {
@@ -108,14 +125,7 @@ impl Index {
 
     pub fn insert(&mut self, text: &str) -> Option<u32> {
         let sig = signature(text, &self.params);
-        let r = self.params.rows;
-        let keys: Vec<u64> = (0..self.params.bands)
-            .map(|b| {
-                sig[b * r..(b + 1) * r]
-                    .iter()
-                    .fold(b as u64, |acc, &v| mix(acc ^ v))
-            })
-            .collect();
+        let keys = band_keys_of(&sig, &self.params);
 
         let mut best: Option<(u32, f64)> = None;
         for (b, key) in keys.iter().enumerate() {
