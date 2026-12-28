@@ -1,5 +1,7 @@
 //! CLI de Auralis-Crawl. `auralis-crawl --help` da el uso.
 
+use auralis_crawl::content;
+use auralis_crawl::extract;
 use auralis_crawl::langid::{self, Model, Trainer};
 use auralis_crawl::pipeline::{Config, Pipeline};
 use auralis_crawl::robots::Robots;
@@ -14,8 +16,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 uso:
   auralis-crawl warc [--out FICHERO.jsonl] [--out-dir DIR --shards N]
-                     [--langid MODELO.alid --lang es,pt,...] [--min-lang-margin X]
-                     [--min-chars N] [--no-dedup] [--no-pii] WARC...
+                     [--langid MODELO.alid --lang es,pt,...] [--min-lang-margin X] [--min-lang-fit X]
+                     [--min-chars N] [--no-main-content] [--no-dedup] [--no-pii] WARC...
       Extrae texto de los registros response HTML, respeta las exclusiones de
       IA y TDM, filtra, detecta la lengua, borra datos personales y deduplica.
       --out escribe un JSONL con la procedencia de cada documento; --out-dir,
@@ -29,6 +31,10 @@ uso:
   auralis-crawl langid guess MODELO.alid [TEXTO]
       Lengua de TEXTO, o de la entrada estándar.
 
+  auralis-crawl html FICHERO.html [--all]
+      Texto del contenido principal de una página (con --all, todos los
+      bloques, con [x] y el motivo en los que el contenido principal descarta).
+
   auralis-crawl robots ROBOTS.TXT RUTA [--agent PRODUCTO]
       Dice si PRODUCTO (por defecto AuralisCrawl) puede pedir RUTA.";
 
@@ -38,6 +44,7 @@ fn main() -> ExitCode {
         Some("warc") => cmd_warc(&args[1..]),
         Some("langid") => cmd_langid(&args[1..]),
         Some("robots") => cmd_robots(&args[1..]),
+        Some("html") => cmd_html(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -89,8 +96,10 @@ fn cmd_warc(args: &[String]) -> Result<(), String> {
                     .collect()
             }
             "--min-lang-margin" => cfg.min_lang_margin = num(need(&mut it, a)?, a)?,
+            "--min-lang-fit" => cfg.min_lang_fit = num(need(&mut it, a)?, a)?,
             "--min-chars" => cfg.min_chars = num(need(&mut it, a)?, a)?,
             "--no-dedup" => cfg.dedup = None,
+            "--no-main-content" => cfg.main_content = None,
             "--no-pii" => cfg.redact_pii = false,
             s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
             s => inputs.push(PathBuf::from(s)),
@@ -167,6 +176,9 @@ fn cmd_warc(args: &[String]) -> Result<(), String> {
     for (reason, n) in &pipe.skipped {
         let r = serde_json::to_string(reason).unwrap_or_default();
         eprintln!("descartados {}: {n}", r.trim_matches('"'));
+    }
+    for (rule, n) in &pipe.quality_fails {
+        eprintln!("  calidad {rule}: {n}");
     }
     let p = &pipe.pii;
     eprintln!(
@@ -267,9 +279,10 @@ fn cmd_langid(args: &[String]) -> Result<(), String> {
             };
             match m.guess(&text) {
                 Some(g) => println!(
-                    "{} margen {:.3} (segunda: {})",
+                    "{} margen {:.3} ajuste {:.3} (segunda: {})",
                     g.lang,
                     g.margin,
+                    g.fit,
                     g.second.as_deref().unwrap_or("-")
                 ),
                 None => println!("? (sin letras)"),
@@ -278,6 +291,31 @@ fn cmd_langid(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.to_string()),
     }
+}
+
+fn cmd_html(args: &[String]) -> Result<(), String> {
+    let all = args.iter().any(|a| a == "--all");
+    let file = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or(USAGE.to_string())?;
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let (_, blocks) = extract::html_blocks(&extract::decode(&bytes, None));
+    let params = content::Params::default();
+    if all {
+        let why = content::explain(&blocks, &params);
+        for (b, w) in blocks.iter().zip(why) {
+            let mark = if matches!(w, "bueno" | "contexto") {
+                "   "
+            } else {
+                "[x]"
+            };
+            println!("{mark} {w:9} {}", b.text);
+        }
+    } else {
+        println!("{}", content::select(&blocks, &params).text);
+    }
+    Ok(())
 }
 
 fn cmd_robots(args: &[String]) -> Result<(), String> {

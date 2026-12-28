@@ -2,15 +2,17 @@
 //!
 //! Orden de las comprobaciones: tipo de registro, estado HTTP, tipo MIME,
 //! reservas de derechos (cabecera `X-Robots-Tag`, `tdm-reservation` y
-//! `<meta name="robots">`), longitud y calidad mínimas, idioma, borrado de
-//! datos personales y, por último, duplicados. Cada descarte se cuenta por
+//! `<meta name="robots">`), contenido principal, longitud mínima, idioma,
+//! calidad, borrado de datos personales y, por último, duplicados. Cada descarte se cuenta por
 //! motivo para el informe.
 
+use crate::content;
 use crate::dedup;
 use crate::extract;
 use crate::http::Response;
 use crate::langid;
 use crate::pii;
+use crate::quality;
 use crate::robots;
 use crate::warc::Record;
 use serde::Serialize;
@@ -21,16 +23,20 @@ use std::collections::BTreeMap;
 pub struct Config {
     /// Caracteres mínimos del texto extraído.
     pub min_chars: usize,
-    /// Fracción mínima de letras sobre los caracteres no blancos.
-    pub min_letter_ratio: f64,
-    /// Fracción máxima de líneas repetidas dentro del documento.
-    pub max_dup_line_ratio: f64,
+    /// Quedarse solo con el contenido principal (sin menús, pies…).
+    /// `None` guarda todos los bloques.
+    pub main_content: Option<content::Params>,
+    /// Reglas de calidad (ver [`quality`]).
+    pub quality: quality::Params,
     /// Deduplicación aproximada entre documentos.
     pub dedup: Option<dedup::Params>,
     /// Lenguas que se guardan (vacío: todas). Requiere un modelo de idioma.
     pub langs: Vec<String>,
     /// Ventaja mínima, en nats por n-grama, de la lengua elegida sobre la segunda.
     pub min_lang_margin: f64,
+    /// Ajuste mínimo a la lengua elegida (ver [`langid::Guess::fit`]): por
+    /// debajo, el texto es de una lengua que el modelo no tiene.
+    pub min_lang_fit: f64,
     /// Sustituir correos, teléfonos, DNI/NIE e IBAN por marcas.
     pub redact_pii: bool,
 }
@@ -39,11 +45,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             min_chars: 300,
-            min_letter_ratio: 0.6,
-            max_dup_line_ratio: 0.3,
+            main_content: Some(content::Params::default()),
+            quality: quality::Params::default(),
             dedup: Some(dedup::Params::default()),
             langs: Vec::new(),
             min_lang_margin: 0.02,
+            min_lang_fit: -1.25,
             redact_pii: true,
         }
     }
@@ -62,7 +69,7 @@ pub enum Skip {
     TdmReserved,
     TooShort,
     LowQuality,
-    /// Lengua no pedida, o detección demasiado dudosa.
+    /// Lengua no pedida, que el modelo no tiene o detección demasiado dudosa.
     Language,
     NearDuplicate,
 }
@@ -79,8 +86,12 @@ pub struct Doc {
     /// Lengua detectada por el modelo propio, si se usó.
     pub lang: Option<String>,
     pub lang_margin: Option<f64>,
+    pub lang_fit: Option<f64>,
     /// Datos personales sustituidos por marcas.
     pub pii_redacted: u32,
+    /// Bloques de la página y cuántos quedaron como contenido principal.
+    pub blocks: usize,
+    pub blocks_kept: usize,
     pub title: Option<String>,
     /// `tdm-policy` declarada, para revisarla aunque no haya reserva.
     pub tdm_policy: Option<String>,
@@ -96,6 +107,8 @@ pub struct Pipeline {
     pub kept: u64,
     pub skipped: BTreeMap<Skip, u64>,
     pub pii: pii::Counts,
+    /// Descartes por calidad, por regla.
+    pub quality_fails: BTreeMap<&'static str, u64>,
     /// Documentos guardados por lengua detectada.
     pub by_lang: BTreeMap<String, u64>,
 }
@@ -113,6 +126,7 @@ impl Pipeline {
             kept: 0,
             skipped: BTreeMap::new(),
             pii: pii::Counts::default(),
+            quality_fails: BTreeMap::new(),
             by_lang: BTreeMap::new(),
         }
     }
@@ -146,7 +160,7 @@ impl Pipeline {
         }
 
         let html = extract::decode(resp.body, resp.charset().as_deref());
-        let page = extract::html(&html);
+        let (mut page, blocks) = extract::html_blocks(&html);
         if page.tdm_reserved {
             return Err(Skip::TdmReserved);
         }
@@ -154,23 +168,41 @@ impl Pipeline {
             return Err(Skip::AiOptOut);
         }
 
-        let chars = page.text.chars().count();
-        if chars < self.cfg.min_chars {
+        let (n_blocks, kept_blocks) = match &self.cfg.main_content {
+            Some(p) => {
+                let sel = content::select(&blocks, p);
+                page.text = sel.text;
+                (sel.blocks, sel.kept)
+            }
+            None => (blocks.len(), blocks.len()),
+        };
+
+        if page.text.chars().count() < self.cfg.min_chars {
             return Err(Skip::TooShort);
-        }
-        if !quality_ok(&page.text, &self.cfg) {
-            return Err(Skip::LowQuality);
         }
 
         let guess = self.model.as_ref().and_then(|m| m.guess(&page.text));
         if self.model.is_some() {
             let ok = guess.as_ref().is_some_and(|g| {
                 g.margin >= self.cfg.min_lang_margin
+                    && g.fit >= self.cfg.min_lang_fit
                     && (self.cfg.langs.is_empty() || self.cfg.langs.contains(&g.lang))
             });
             if !ok {
                 return Err(Skip::Language);
             }
+        }
+
+        let lang = guess
+            .as_ref()
+            .map(|g| g.lang.as_str())
+            .or(page.lang.as_deref().map(|l| {
+                // `es-ES` → `es`
+                l.split(['-', '_']).next().unwrap_or(l)
+            }));
+        if let Err(rule) = quality::check(&page.text, lang, &self.cfg.quality) {
+            *self.quality_fails.entry(rule).or_default() += 1;
+            return Err(Skip::LowQuality);
         }
 
         let (text, pii_counts) = if self.cfg.redact_pii {
@@ -201,7 +233,10 @@ impl Pipeline {
             lang_declared: page.lang,
             lang: guess.as_ref().map(|g| g.lang.clone()),
             lang_margin: guess.as_ref().map(|g| g.margin),
+            lang_fit: guess.as_ref().map(|g| g.fit),
             pii_redacted: pii_counts.total(),
+            blocks: n_blocks,
+            blocks_kept: kept_blocks,
             title: page.title,
             tdm_policy: page.tdm_policy,
             sha256: hex(&Sha256::digest(text.as_bytes())),
@@ -209,23 +244,6 @@ impl Pipeline {
             text,
         })
     }
-}
-
-fn quality_ok(text: &str, cfg: &Config) -> bool {
-    let (mut letters, mut visible) = (0usize, 0usize);
-    for c in text.chars().filter(|c| !c.is_whitespace()) {
-        visible += 1;
-        if c.is_alphabetic() {
-            letters += 1;
-        }
-    }
-    if visible == 0 || (letters as f64) < cfg.min_letter_ratio * visible as f64 {
-        return false;
-    }
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let unique: std::collections::HashSet<&str> = lines.iter().copied().collect();
-    let dup = lines.len() - unique.len();
-    (dup as f64) <= cfg.max_dup_line_ratio * lines.len().max(1) as f64
 }
 
 fn hex(bytes: &[u8]) -> String {
