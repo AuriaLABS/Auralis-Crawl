@@ -1,0 +1,284 @@
+# Lista de sitios de partida para el corpus de C2. `auralis-crawl crawl`
+# la usa si no se le pasa --sites. Desde lo que guarda de estos sitios va
+# descubriendo otros (--explore). Todos pasan por las mismas reglas:
+# robots.txt, reservas TDM y noai, nada detrás de registro, 1 s como mínimo
+# entre peticiones a un mismo sitio. Lo que un sitio reserva no se guarda.
+#
+# Campos: host, seeds (URL de entrada), reason (obligatorio), max_pages
+# (por defecto 1000), hosts (otros hosts del mismo sitio), sitemaps.
+
+[[site]]
+host = "www.cervantesvirtual.com"
+seeds = ["https://www.cervantesvirtual.com/"]
+max_pages = 3000
+reason = "Biblioteca Virtual Miguel de Cervantes: obras clásicas en español [es]"
+
+[[site]]
+host = "cvc.cervantes.es"
+seeds = ["https://cvc.cervantes.es/"]
+max_pages = 3000
+reason = "Centro Virtual Cervantes: textos sobre lengua y cultura [es]"
+
+[[site]]
+host = "www.rae.es"
+seeds = ["https://www.rae.es/"]
+max_pages = 3000
+reason = "Real Academia Española: textos sobre la lengua [es]"
+
+[[site]]
+host = "www.fundeu.es"
+seeds = ["https://www.fundeu.es/"]
+max_pages = 3000
+reason = "FundéuRAE: notas sobre el uso del español [es]"
+
+[[site]]
+host = "www.boe.es"
+seeds = ["https://www.boe.es/"]
+max_pages = 3000
+reason = "Boletín Oficial del Estado: legislación y textos oficiales [es]"
+
+[[site]]
+host = "www.ine.es"
+seeds = ["https://www.ine.es/"]
+max_pages = 3000
+reason = "Instituto Nacional de Estadística: textos divulgativos [es]"
+
+[[site]]
+host = "www.csic.es"
+seeds = ["https://www.csic.es/"]
+max_pages = 3000
+reason = "CSIC: divulgación científica [es]"
+
+[[site]]
+host = "www.uned.es"
+seeds = ["https://www.uned.es/"]
+max_pages = 3000
+reason = "UNED: textos universitarios [es]"
+
+[[site]]
+host = "www.ucm.es"
+seeds = ["https://www.ucm.es/"]
+max_pages = 3000
+reason = "Universidad Complutense: textos universitarios [es]"
+
+[[site]]
+host = "www.unam.mx"
+seeds = ["https://www.unam.mx/"]
+max_pages = 3000
+reason = "UNAM: textos universitarios [es]"
+
+[[site]]
+host = "www.ciencia.unam.mx"
+seeds = ["https://www.ciencia.unam.mx/"]
+max_pages = 3000
+reason = "UNAM Global / divulgación científica [es]"
+
+[[site]]
+host = "es.globalvoices.org"
+seeds = ["https://es.globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en español (CC BY) [es]"
+
+[[site]]
+host = "www.20minutos.es"
+seeds = ["https://www.20minutos.es/"]
+max_pages = 3000
+reason = "Prensa general (publica con licencia CC BY-SA) [es]"
+
+[[site]]
+host = "www.rtve.es"
+seeds = ["https://www.rtve.es/"]
+max_pages = 3000
+reason = "Radiotelevisión pública: noticias y reportajes [es]"
+
+[[site]]
+host = "www.agenciasinc.es"
+seeds = ["https://www.agenciasinc.es/"]
+max_pages = 3000
+reason = "Agencia SINC: periodismo científico (CC BY 4.0) [es]"
+
+[[site]]
+host = "www.scielo.org.mx"
+seeds = ["https://www.scielo.org.mx/"]
+max_pages = 3000
+reason = "SciELO México: artículos en acceso abierto [es]"
+
+[[site]]
+host = "scielo.isciii.es"
+seeds = ["https://scielo.isciii.es/"]
+max_pages = 3000
+reason = "SciELO España: artículos en acceso abierto [es]"
+
+[[site]]
+host = "www.scielo.cl"
+seeds = ["https://www.scielo.cl/"]
+max_pages = 3000
+reason = "SciELO Chile: artículos en acceso abierto [es]"
+
+[[site]]
+host = "www.argentina.gob.ar"
+seeds = ["https://www.argentina.gob.ar/"]
+max_pages = 3000
+reason = "Gobierno de Argentina: información pública [es]"
+
+[[site]]
+host = "www.gob.mx"
+seeds = ["https://www.gob.mx/"]
+max_pages = 3000
+reason = "Gobierno de México: información pública [es]"
+
+[[site]]
+host = "www.bne.es"
+seeds = ["https://www.bne.es/"]
+max_pages = 3000
+reason = "Biblioteca Nacional de España [es]"
+
+[[site]]
+host = "www.museodelprado.es"
+seeds = ["https://www.museodelprado.es/"]
+max_pages = 3000
+reason = "Museo del Prado: textos de la colección [es]"
+
+[[site]]
+host = "www.iec.cat"
+seeds = ["https://www.iec.cat/"]
+max_pages = 3000
+reason = "Institut d'Estudis Catalans [ca]"
+
+[[site]]
+host = "www.vilaweb.cat"
+seeds = ["https://www.vilaweb.cat/"]
+max_pages = 3000
+reason = "Prensa general en catalán [ca]"
+
+[[site]]
+host = "www.ccma.cat"
+seeds = ["https://www.ccma.cat/"]
+max_pages = 3000
+reason = "Corporació Catalana de Mitjans Audiovisuals: noticias [ca]"
+
+[[site]]
+host = "www.uab.cat"
+seeds = ["https://www.uab.cat/"]
+max_pages = 3000
+reason = "Universitat Autònoma de Barcelona [ca]"
+
+[[site]]
+host = "ca.globalvoices.org"
+seeds = ["https://ca.globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en catalán (CC BY) [ca]"
+
+[[site]]
+host = "agenciabrasil.ebc.com.br"
+seeds = ["https://agenciabrasil.ebc.com.br/"]
+max_pages = 3000
+reason = "Agência Brasil: noticias (CC BY 4.0) [pt]"
+
+[[site]]
+host = "www.scielo.br"
+seeds = ["https://www.scielo.br/"]
+max_pages = 3000
+reason = "SciELO Brasil: artículos en acceso abierto [pt]"
+
+[[site]]
+host = "www.rtp.pt"
+seeds = ["https://www.rtp.pt/"]
+max_pages = 3000
+reason = "Rádio e Televisão de Portugal: noticias [pt]"
+
+[[site]]
+host = "pt.globalvoices.org"
+seeds = ["https://pt.globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en portugués (CC BY) [pt]"
+
+[[site]]
+host = "www.publico.pt"
+seeds = ["https://www.publico.pt/"]
+max_pages = 3000
+reason = "Prensa general en portugués [pt]"
+
+[[site]]
+host = "fr.globalvoices.org"
+seeds = ["https://fr.globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en francés (CC BY) [fr]"
+
+[[site]]
+host = "www.vie-publique.fr"
+seeds = ["https://www.vie-publique.fr/"]
+max_pages = 3000
+reason = "Vie publique: información pública [fr]"
+
+[[site]]
+host = "www.cnrs.fr"
+seeds = ["https://www.cnrs.fr/"]
+max_pages = 3000
+reason = "CNRS: divulgación científica [fr]"
+
+[[site]]
+host = "theconversation.com"
+seeds = ["https://theconversation.com/"]
+max_pages = 3000
+reason = "The Conversation: divulgación académica (CC BY-ND), varias lenguas [en]"
+
+[[site]]
+host = "www.liberliber.it"
+seeds = ["https://www.liberliber.it/"]
+max_pages = 3000
+reason = "Liber Liber: obras de dominio público en italiano [it]"
+
+[[site]]
+host = "it.globalvoices.org"
+seeds = ["https://it.globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en italiano (CC BY) [it]"
+
+[[site]]
+host = "www.treccani.it"
+seeds = ["https://www.treccani.it/"]
+max_pages = 3000
+reason = "Treccani: enciclopedia y lengua italiana [it]"
+
+[[site]]
+host = "www.istat.it"
+seeds = ["https://www.istat.it/"]
+max_pages = 3000
+reason = "Istat: textos divulgativos [it]"
+
+[[site]]
+host = "globalvoices.org"
+seeds = ["https://globalvoices.org/"]
+max_pages = 3000
+reason = "Global Voices en inglés (CC BY) [en]"
+
+[[site]]
+host = "www.gutenberg.org"
+seeds = ["https://www.gutenberg.org/"]
+max_pages = 3000
+reason = "Project Gutenberg: obras de dominio público [en]"
+
+[[site]]
+host = "www.nasa.gov"
+seeds = ["https://www.nasa.gov/"]
+max_pages = 3000
+reason = "NASA: divulgación (dominio público en EE. UU.) [en]"
+
+[[site]]
+host = "www.loc.gov"
+seeds = ["https://www.loc.gov/"]
+max_pages = 3000
+reason = "Library of Congress [en]"
+
+[[site]]
+host = "journals.plos.org"
+seeds = ["https://journals.plos.org/"]
+max_pages = 3000
+reason = "PLOS: artículos en acceso abierto (CC BY) [en]"
+
+[[site]]
+host = "www.gov.uk"
+seeds = ["https://www.gov.uk/"]
+max_pages = 3000
+reason = "Gobierno del Reino Unido (Open Government Licence) [en]"

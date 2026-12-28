@@ -37,6 +37,17 @@ uso:
       https://data.commoncrawl.org/); --worker I/N toma la parte I (desde 0)
       de N, para repartir la lista entre máquinas. --jobs es también el número
       de descargas simultáneas.
+  auralis-crawl crawl --out-dir DIR [--sites SITIOS.toml] [--explore N] [--jobs N]
+                      [--langid MODELO.alid --lang es,pt,...] [--contact X] [--delay S]
+                      [--max-pages N] [--discovered-pages N]
+      Rastrea la web y guarda WARC en DIR. Sin --sites usa la lista de C2 que
+      va dentro del programa. Con --explore N (por defecto 2000; 0 para solo
+      la lista) va añadiendo los sitios a los que enlazan las páginas
+      guardadas, hasta N sitios. Respeta robots.txt, TDMRep y noai, no pasa
+      de registros ni muros de pago, y espera como mínimo 1 s (--delay, que
+      no baja de 1) entre peticiones a un mismo sitio. Con --langid y --lang
+      solo guarda, y solo sigue, las páginas de esas lenguas. Al relanzar
+      sigue donde lo dejó.
   auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan.
@@ -70,6 +81,7 @@ fn main() -> ExitCode {
         Some("html") => cmd_html(&args[1..]),
         Some("batch") => cmd_batch(&args[1..]),
         Some("dedup") => cmd_dedup(&args[1..]),
+        Some("crawl") => cmd_crawl(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -479,6 +491,83 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             r.failed.len()
         ));
     }
+    Ok(())
+}
+
+fn cmd_crawl(args: &[String]) -> Result<(), String> {
+    use auralis_crawl::crawl;
+    let mut out: Option<PathBuf> = None;
+    let mut sites_path: Option<PathBuf> = None;
+    let mut contact = crawl::DEFAULT_CONTACT.to_string();
+    let mut delay = 1.0f64;
+    let mut opts = crawl::ExploreOpts::default();
+    let mut max_pages: Option<usize> = None;
+    let mut pcfg = Config::default();
+    let mut model_path: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out-dir" => out = Some(need(&mut it, a)?.into()),
+            "--sites" => sites_path = Some(need(&mut it, a)?.into()),
+            "--contact" => contact = need(&mut it, a)?.clone(),
+            "--delay" => delay = num(need(&mut it, a)?, a)?,
+            "--explore" => opts.max_sites = num(need(&mut it, a)?, a)?,
+            "--jobs" => opts.jobs = num(need(&mut it, a)?, a)?,
+            "--max-pages" => max_pages = Some(num(need(&mut it, a)?, a)?),
+            "--discovered-pages" => opts.discovered_pages = num(need(&mut it, a)?, a)?,
+            s if pipeline_opt(s, &mut it, &mut pcfg, &mut model_path)? => {}
+            s => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+        }
+    }
+    let out = out.ok_or("falta --out-dir")?;
+    if delay.is_nan() || delay < 1.0 {
+        return Err("--delay no puede bajar de 1 s".into());
+    }
+    if contact.trim().is_empty() {
+        return Err("--contact no puede ir vacío".into());
+    }
+    let mut sites = match &sites_path {
+        Some(p) => crawl::load_sites(p)?,
+        None => crawl::parse_sites(crawl::DEFAULT_SITES)?,
+    };
+    if let Some(n) = max_pages {
+        for s in &mut sites {
+            s.max_pages = n;
+        }
+    }
+    let model = model_for(&pcfg, model_path.as_deref())?;
+    let lang_filter = match model {
+        Some(m) if !pcfg.langs.is_empty() => Some(crawl::LangFilter {
+            model: m,
+            langs: pcfg.langs.clone(),
+            min_margin: pcfg.min_lang_margin,
+            min_fit: pcfg.min_lang_fit,
+            min_chars: pcfg.min_chars,
+        }),
+        _ => None,
+    };
+    let cfg = crawl::Config {
+        contact,
+        min_delay: std::time::Duration::from_secs_f64(delay),
+        max_page_bytes: 5 << 20,
+        timeout: std::time::Duration::from_secs(30),
+        lang_filter,
+    };
+    eprintln!("user-agent: {}", cfg.user_agent());
+    let opts = crawl::ExploreOpts {
+        max_sites: opts.max_sites.max(sites.len()),
+        ..opts
+    };
+    let start = std::time::Instant::now();
+    let summary = crawl::explore(&sites, &cfg, &out, &opts, &|m| eprintln!("{m}"))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    eprintln!(
+        "rastreo terminado: {} sitios de {} conocidos, {} páginas guardadas en esta tanda, {:.0} min",
+        summary.sites_done,
+        summary.sites_known,
+        summary.pages_stored,
+        start.elapsed().as_secs_f64() / 60.0
+    );
     Ok(())
 }
 

@@ -1,0 +1,1289 @@
+//! Rastreador dirigido: solo los sitios de una lista, con reglas que no se
+//! pueden desactivar.
+//!
+//! - **robots.txt** (RFC 9309) con el token `AuralisCrawl`, por host. Un 4xx
+//!   significa sin restricciones; un 5xx o un error de red, que el host no se
+//!   rastrea.
+//! - **Ritmo**: una petición cada vez por sitio, separadas por el mayor de
+//!   `min_delay` y `Crawl-delay`. 429 y 503 esperan (`Retry-After` o el doble
+//!   del ritmo) y se reintentan hasta 3 veces.
+//! - **Reservas de minería de datos**: `/.well-known/tdmrep.json` (W3C
+//!   TDMRep) por host, y las cabeceras `tdm-reservation: 1` y
+//!   `X-Robots-Tag: noai`. Lo reservado no se guarda. Las reservas en
+//!   `<meta>` las quita después el pipeline.
+//! - **Nada detrás de medidas técnicas**: solo GET, sin cookies, sin
+//!   formularios; un 401 o 403 se anota y se deja.
+//! - **Solo los hosts de la lista**: las redirecciones no se siguen solas;
+//!   la nueva URL entra en la cola solo si es de un host permitido.
+//! - **Identificable**: `User-Agent: AuralisCrawl/<versión> (+repositorio;
+//!   contacto)`.
+//!
+//! Lo que se guarda es WARC ([`crate::warcwriter`]): el resto del pipeline
+//! (`batch`, `dedup`) lo procesa igual que Common Crawl. La cola y las URL
+//! visitadas se guardan para poder reanudar.
+
+use crate::langid::Model;
+use crate::robots::{self, Robots};
+use crate::warcwriter::WarcWriter;
+use crate::USER_AGENT_PRODUCT;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// Un sitio de la lista (`sitios.toml`, sección `[[site]]`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Site {
+    /// Host principal; también se permiten los hosts de `seeds` y `hosts`.
+    pub host: String,
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Páginas HTML como mucho que se guardan de este sitio.
+    #[serde(default = "default_max_pages")]
+    pub max_pages: usize,
+    /// Por qué se rastrea (obligatorio: queda en el informe).
+    pub reason: String,
+    /// Quién lo añadió a la lista.
+    #[serde(default)]
+    pub owner: String,
+    /// Leer también los sitemaps (por defecto sí).
+    #[serde(default = "yes")]
+    pub sitemaps: bool,
+}
+
+fn default_max_pages() -> usize {
+    1000
+}
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SiteList {
+    #[serde(rename = "site", default)]
+    pub sites: Vec<Site>,
+}
+
+/// La lista de partida de C2 que va dentro del programa
+/// (`sitios/c2.toml`).
+pub const DEFAULT_SITES: &str = include_str!("../sitios/c2.toml");
+
+/// Contacto por defecto: las incidencias del repositorio, donde se puede
+/// pedir que se excluya un sitio.
+pub const DEFAULT_CONTACT: &str = "exclusiones: https://github.com/AuriaLABS/Auralis-Crawl/issues";
+
+pub fn load_sites(path: &Path) -> Result<Vec<Site>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_sites(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn parse_sites(text: &str) -> Result<Vec<Site>, String> {
+    let list: SiteList = toml::from_str(text).map_err(|e| e.to_string())?;
+    for s in &list.sites {
+        if s.reason.trim().is_empty() {
+            return Err(format!("{}: falta reason", s.host));
+        }
+        if s.seeds.is_empty() {
+            return Err(format!("{}: falta al menos una semilla", s.host));
+        }
+    }
+    Ok(list.sites)
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Contacto para pedir exclusiones (correo o URL). Obligatorio.
+    pub contact: String,
+    /// Mínimo entre dos peticiones a un mismo sitio. El CLI no deja bajar
+    /// de 1 s; los tests usan menos con un servidor local.
+    pub min_delay: Duration,
+    pub max_page_bytes: u64,
+    pub timeout: Duration,
+    /// Si está, solo se guardan (y se siguen sus enlaces) las páginas cuyo
+    /// contenido principal es de una de estas lenguas.
+    pub lang_filter: Option<LangFilter>,
+}
+
+#[derive(Clone)]
+pub struct LangFilter {
+    pub model: Arc<Model>,
+    pub langs: Vec<String>,
+    pub min_margin: f64,
+    pub min_fit: f64,
+    /// Caracteres mínimos de contenido para decidir; con menos, la página no
+    /// se guarda pero sus enlaces sí se siguen (portadas con poco texto).
+    pub min_chars: usize,
+}
+
+impl std::fmt::Debug for LangFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LangFilter({:?})", self.langs)
+    }
+}
+
+/// Qué hacer con una página según su lengua.
+enum LangVerdict {
+    Keep(String),
+    /// Poco texto: no se guarda, pero se siguen sus enlaces.
+    TooShort,
+    Other,
+}
+
+fn judge(filter: &LangFilter, html: &str) -> LangVerdict {
+    let (_, blocks) = crate::extract::html_blocks(html);
+    let text = crate::content::select(&blocks, &crate::content::Params::default()).text;
+    if text.chars().count() < filter.min_chars {
+        return LangVerdict::TooShort;
+    }
+    match filter.model.guess(&text) {
+        Some(g)
+            if g.margin >= filter.min_margin
+                && g.fit >= filter.min_fit
+                && filter.langs.contains(&g.lang) =>
+        {
+            LangVerdict::Keep(g.lang)
+        }
+        _ => LangVerdict::Other,
+    }
+}
+
+impl Config {
+    pub fn user_agent(&self) -> String {
+        format!(
+            "{USER_AGENT_PRODUCT}/{} (+https://github.com/AuriaLABS/Auralis-Crawl; {})",
+            env!("CARGO_PKG_VERSION"),
+            self.contact
+        )
+    }
+}
+
+/// Una regla de `/.well-known/tdmrep.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TdmRule {
+    pub location: String,
+    #[serde(rename = "tdm-reservation", default)]
+    pub reservation: u8,
+    #[serde(rename = "tdm-policy", default)]
+    pub policy: Option<String>,
+}
+
+/// ¿Reserva TDMRep para esta ruta? Gana la primera regla que encaja.
+pub fn tdm_reserved(rules: &[TdmRule], path: &str) -> bool {
+    rules
+        .iter()
+        .find(|r| robots::path_matches(&r.location, path))
+        .is_some_and(|r| r.reservation == 1)
+}
+
+/// Extensiones que no son páginas: ni se piden.
+const SKIP_EXT: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "svg", "ico", "bmp", "tif", "tiff", "mp3", "mp4", "avi",
+    "mov", "webm", "ogg", "wav", "flac", "zip", "gz", "tgz", "rar", "7z", "tar", "exe", "dmg",
+    "iso", "msi", "apk", "css", "js", "json", "woff", "woff2", "ttf", "eot", "pdf", "doc", "docx",
+    "xls", "xlsx", "ppt", "pptx",
+];
+
+fn skip_by_extension(u: &Url) -> bool {
+    u.path()
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.rsplit_once('.'))
+        .is_some_and(|(_, ext)| SKIP_EXT.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// URL canónica para la cola: sin fragmento.
+fn canon(mut u: Url) -> Url {
+    u.set_fragment(None);
+    u
+}
+
+/// Enlaces `<a href>` de una página, resueltos contra `base`, sin los
+/// `rel="nofollow"`. Si la página dice `<meta name="robots" content="nofollow">`,
+/// ninguno.
+pub fn links(html: &str, base: &Url) -> Vec<Url> {
+    let lower = html.to_ascii_lowercase();
+    let page_nofollow = lower.match_indices("<meta").any(|(i, _)| {
+        let tag = &lower[i..lower[i..].find('>').map_or(lower.len(), |e| i + e)];
+        tag.contains("robots") && tag.contains("nofollow")
+    });
+    if page_nofollow {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, _) in lower.match_indices("<a") {
+        let after = lower.as_bytes().get(i + 2).copied().unwrap_or(b'>');
+        if !after.is_ascii_whitespace() {
+            continue;
+        }
+        let end = lower[i..].find('>').map_or(lower.len(), |e| i + e);
+        let tag_l = &lower[i..end];
+        if tag_l.contains("nofollow") {
+            continue;
+        }
+        let Some(h) = tag_l.find("href") else {
+            continue;
+        };
+        let rest = &html[i + h + 4..end];
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+            _ => rest.split(|c: char| c.is_whitespace()).next().unwrap_or(""),
+        };
+        let value = crate::extract::decode_entities(value.trim());
+        if value.is_empty()
+            || value.starts_with('#')
+            || value.starts_with("javascript:")
+            || value.starts_with("mailto:")
+        {
+            continue;
+        }
+        if let Ok(u) = base.join(&value) {
+            if u.scheme() == "http" || u.scheme() == "https" {
+                out.push(canon(u));
+            }
+        }
+    }
+    out
+}
+
+/// URL de un sitemap (`<loc>`). `index` es true si es un índice de sitemaps.
+pub fn sitemap_locs(xml: &str) -> (Vec<String>, bool) {
+    let index = xml.contains("<sitemapindex");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(s) = rest.find("<loc>") {
+        rest = &rest[s + 5..];
+        let Some(e) = rest.find("</loc>") else { break };
+        let loc = rest[..e].trim();
+        let loc = loc
+            .strip_prefix("<![CDATA[")
+            .and_then(|l| l.strip_suffix("]]>"))
+            .unwrap_or(loc);
+        out.push(crate::extract::decode_entities(loc.trim()));
+        rest = &rest[e + 6..];
+    }
+    (out, index)
+}
+
+/// Informe de un sitio.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct SiteReport {
+    pub host: String,
+    pub reason: String,
+    pub requests: u64,
+    pub stored: u64,
+    pub robots_disallowed: u64,
+    pub tdm_reserved: u64,
+    pub ai_opt_out: u64,
+    pub not_html: u64,
+    pub off_site: u64,
+    pub http_errors: u64,
+    pub redirects: u64,
+    pub skipped_ext: u64,
+    /// Páginas en lenguas que no se buscan (con filtro de lengua).
+    pub other_lang: u64,
+    /// Páginas guardadas por lengua (con filtro de lengua).
+    pub by_lang: std::collections::BTreeMap<String, u64>,
+    /// Hosts de fuera del sitio enlazados desde páginas guardadas, con
+    /// cuántas veces: de aquí salen los sitios nuevos al explorar.
+    #[serde(skip)]
+    pub external_hosts: HashMap<String, u32>,
+    pub unreachable_hosts: Vec<String>,
+    pub queue_left: usize,
+    /// Se dejó porque las primeras peticiones no dieron ninguna página útil.
+    pub gave_up: bool,
+    pub warc_files: Vec<String>,
+}
+
+struct HostInfo {
+    robots: Option<Robots>,
+    tdm: Vec<TdmRule>,
+}
+
+struct Fetched {
+    status: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct Crawler<'a> {
+    cfg: &'a Config,
+    agent: ureq::Agent,
+    delay: Duration,
+    last: Option<Instant>,
+    hosts: HashMap<String, HostInfo>,
+    report: SiteReport,
+}
+
+impl Crawler<'_> {
+    fn wait_turn(&mut self) {
+        if let Some(t) = self.last {
+            let since = t.elapsed();
+            if since < self.delay {
+                std::thread::sleep(self.delay - since);
+            }
+        }
+        self.last = Some(Instant::now());
+    }
+
+    /// Una petición GET, respetando el ritmo. `Err` es un error de red.
+    fn get(&mut self, url: &str) -> Result<Fetched, String> {
+        self.wait_turn();
+        self.report.requests += 1;
+        let resp = match self.agent.get(url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
+        };
+        let status = resp.status();
+        let reason = resp.status_text().to_string();
+        let headers: Vec<(String, String)> = resp
+            .headers_names()
+            .into_iter()
+            .flat_map(|n| {
+                resp.all(&n)
+                    .into_iter()
+                    .map(|v| (n.clone(), v.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(self.cfg.max_page_bytes)
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        Ok(Fetched {
+            status,
+            reason,
+            headers,
+            body,
+        })
+    }
+
+    fn host_info(&mut self, u: &Url) -> bool {
+        let host = u.host_str().unwrap_or_default().to_string();
+        if self.hosts.contains_key(&host) {
+            return self.hosts[&host].robots.is_some();
+        }
+        let origin = u.origin().ascii_serialization();
+        let robots = match self.get(&format!("{origin}/robots.txt")) {
+            Ok(f) if f.status == 200 => Some(Robots::parse(&String::from_utf8_lossy(&f.body))),
+            Ok(f) if (400..500).contains(&f.status) => Some(Robots::default()),
+            _ => None,
+        };
+        if robots.is_none() {
+            self.report.unreachable_hosts.push(host.clone());
+        }
+        if let Some(r) = &robots {
+            if let Some(d) = r.crawl_delay(USER_AGENT_PRODUCT) {
+                let d = Duration::from_secs_f64(d.min(60.0));
+                self.delay = self.delay.max(d);
+            }
+        }
+        let tdm = if robots.is_some() {
+            match self.get(&format!("{origin}/.well-known/tdmrep.json")) {
+                Ok(f) if f.status == 200 => serde_json::from_slice(&f.body).unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let ok = robots.is_some();
+        self.hosts.insert(host, HostInfo { robots, tdm });
+        ok
+    }
+}
+
+fn header<'a>(h: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> + 'a {
+    let name = name.to_string();
+    h.iter()
+        .filter(move |(k, _)| k.eq_ignore_ascii_case(&name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn path_and_query(u: &Url) -> String {
+    match u.query() {
+        Some(q) => format!("{}?{q}", u.path()),
+        None => u.path().to_string(),
+    }
+}
+
+/// Rastrea un sitio y escribe sus WARC en `out`. Reanuda con
+/// `HOST.visited` y `HOST.queue` si existen.
+pub fn crawl_site(
+    site: &Site,
+    cfg: &Config,
+    out: &Path,
+    progress: &dyn Fn(&str),
+) -> io::Result<SiteReport> {
+    fs::create_dir_all(out)?;
+    let stem = host_stem(&site.host);
+    let info = warcinfo(cfg, &site.reason);
+    let mut w = WarcWriter::new(out, &stem, &info, 1 << 30);
+    let mut r = crawl_site_into(site, cfg, Some(out), &mut w, progress)?;
+    r.warc_files = w
+        .finish()?
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok(r)
+}
+
+pub fn host_stem(host: &str) -> String {
+    host.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn warcinfo(cfg: &Config, description: &str) -> String {
+    format!(
+        "software: {ua}\r\nformat: WARC File Format 1.1\r\nhttp-header-user-agent: {ua}\r\nrobots: obey\r\ndescription: {description}\r\n",
+        ua = cfg.user_agent()
+    )
+}
+
+/// Como [`crawl_site`], escribiendo en un `WarcWriter` dado. Con `state`,
+/// guarda allí `HOST.visited` y `HOST.queue` para reanudar; sin él, no
+/// guarda estado (la exploración lleva el suyo por host).
+pub fn crawl_site_into(
+    site: &Site,
+    cfg: &Config,
+    state: Option<&Path>,
+    w: &mut WarcWriter,
+    progress: &dyn Fn(&str),
+) -> io::Result<SiteReport> {
+    let mut allowed: HashSet<String> = HashSet::new();
+    allowed.insert(site.host.to_ascii_lowercase());
+    for h in &site.hosts {
+        allowed.insert(h.to_ascii_lowercase());
+    }
+    let mut seeds: Vec<Url> = Vec::new();
+    for s in &site.seeds {
+        let u = Url::parse(s)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{s}: {e}")))?;
+        if let Some(h) = u.host_str() {
+            allowed.insert(h.to_ascii_lowercase());
+        }
+        seeds.push(canon(u));
+    }
+
+    let stem = host_stem(&site.host);
+    let visited_path = state.map(|d| d.join(format!("{stem}.visited")));
+    let queue_path = state.map(|d| d.join(format!("{stem}.queue")));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stored_before = 0usize;
+    if let Some(vp) = visited_path.as_ref().filter(|p| p.exists()) {
+        for line in BufReader::new(fs::File::open(vp)?).lines() {
+            let line = line?;
+            if let Some(u) = line.strip_prefix("+ ") {
+                stored_before += 1;
+                seen.insert(u.to_string());
+            } else if let Some(u) = line.strip_prefix("- ") {
+                seen.insert(u.to_string());
+            }
+        }
+    }
+    let mut queue: VecDeque<(Url, u8)> = VecDeque::new();
+    if let Some(qp) = queue_path.as_ref().filter(|p| p.exists()) {
+        for line in BufReader::new(fs::File::open(qp)?).lines() {
+            if let Ok(u) = Url::parse(line?.trim()) {
+                queue.push_back((u, 0));
+            }
+        }
+    }
+    let resumed = !queue.is_empty() || !seen.is_empty();
+    if !resumed {
+        queue.extend(seeds.iter().cloned().map(|u| (u, 0)));
+    }
+    let mut visited_log: Option<fs::File> = match &visited_path {
+        Some(p) => Some(OpenOptions::new().create(true).append(true).open(p)?),
+        None => None,
+    };
+
+    let agent = ureq::AgentBuilder::new()
+        .user_agent(&cfg.user_agent())
+        .redirects(0)
+        .timeout_connect(cfg.timeout)
+        .timeout_read(cfg.timeout)
+        .build();
+    let mut c = Crawler {
+        cfg,
+        agent,
+        delay: cfg.min_delay,
+        last: None,
+        hosts: HashMap::new(),
+        report: SiteReport {
+            host: site.host.clone(),
+            reason: site.reason.clone(),
+            ..Default::default()
+        },
+    };
+
+    // Sitemaps: los de robots.txt o /sitemap.xml, con un nivel de índice.
+    if site.sitemaps && !resumed {
+        let first = seeds[0].clone();
+        if c.host_info(&first) {
+            let host = first.host_str().unwrap_or_default().to_string();
+            let mut maps: Vec<String> = c.hosts[&host]
+                .robots
+                .as_ref()
+                .map(|r| r.sitemaps.clone())
+                .unwrap_or_default();
+            if maps.is_empty() {
+                maps.push(format!(
+                    "{}/sitemap.xml",
+                    first.origin().ascii_serialization()
+                ));
+            }
+            let mut pending: VecDeque<(String, bool)> =
+                maps.into_iter().map(|m| (m, true)).collect();
+            let mut found = 0usize;
+            while let Some((m, may_nest)) = pending.pop_front() {
+                if found >= site.max_pages * 2 {
+                    break;
+                }
+                let Ok(mu) = Url::parse(&m) else { continue };
+                if !allowed.contains(&mu.host_str().unwrap_or_default().to_ascii_lowercase()) {
+                    continue;
+                }
+                let Ok(f) = c.get(&m) else { continue };
+                if f.status != 200 {
+                    continue;
+                }
+                let xml = if m.ends_with(".gz") {
+                    let mut s = String::new();
+                    let _ = flate2::read::MultiGzDecoder::new(&f.body[..]).read_to_string(&mut s);
+                    s
+                } else {
+                    String::from_utf8_lossy(&f.body).into_owned()
+                };
+                let (locs, index) = sitemap_locs(&xml);
+                for l in locs {
+                    if index {
+                        if may_nest {
+                            pending.push_back((l, false));
+                        }
+                    } else if let Ok(u) = Url::parse(&l) {
+                        queue.push_back((canon(u), 0));
+                        found += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stored = stored_before;
+    let mut log = |line: String| -> io::Result<()> {
+        match visited_log.as_mut() {
+            Some(f) => writeln!(f, "{line}"),
+            None => Ok(()),
+        }
+    };
+
+    while stored < site.max_pages {
+        // Un sitio que casi no da páginas útiles (otra lengua, todo
+        // reservado, todo errores) se deja pronto: no más de 3 peticiones por
+        // página que se podría guardar, y se abandona si las 50 primeras no
+        // dan ninguna.
+        let fetched = c.report.requests as usize;
+        if fetched >= site.max_pages * 3 + 20 || (fetched >= 50 && stored == stored_before) {
+            c.report.gave_up = fetched >= 50 && stored == stored_before;
+            break;
+        }
+        let Some((u, attempt)) = queue.pop_front() else {
+            break;
+        };
+        let key = u.as_str().to_string();
+        if attempt == 0 && !seen.insert(key.clone()) {
+            continue;
+        }
+        let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+        if !allowed.contains(&host) {
+            c.report.off_site += 1;
+            continue;
+        }
+        if skip_by_extension(&u) {
+            c.report.skipped_ext += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        if !c.host_info(&u) {
+            log(format!("- {key}"))?;
+            continue;
+        }
+        let pq = path_and_query(&u);
+        let hi = &c.hosts[&host];
+        if !hi.robots.as_ref().unwrap().allowed(USER_AGENT_PRODUCT, &pq) {
+            c.report.robots_disallowed += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        if tdm_reserved(&hi.tdm, u.path()) {
+            c.report.tdm_reserved += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        let f = match c.get(&key) {
+            Ok(f) => f,
+            Err(e) => {
+                c.report.http_errors += 1;
+                progress(&format!("{key}: {e}"));
+                log(format!("- {key}"))?;
+                continue;
+            }
+        };
+        match f.status {
+            200 => {}
+            301 | 302 | 303 | 307 | 308 => {
+                c.report.redirects += 1;
+                if let Some(loc) = header(&f.headers, "location").next() {
+                    if let Ok(nu) = u.join(loc) {
+                        queue.push_front((canon(nu), 0));
+                    }
+                }
+                log(format!("- {key}"))?;
+                continue;
+            }
+            429 | 503 if attempt < 3 => {
+                let after = header(&f.headers, "retry-after")
+                    .next()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(c.delay * 2)
+                    .min(Duration::from_secs(300));
+                std::thread::sleep(after);
+                c.delay = (c.delay * 2).min(Duration::from_secs(60));
+                queue.push_front((u, attempt + 1));
+                continue;
+            }
+            _ => {
+                c.report.http_errors += 1;
+                log(format!("- {key}"))?;
+                continue;
+            }
+        }
+        let mime = header(&f.headers, "content-type")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(mime.starts_with("text/html") || mime.starts_with("application/xhtml")) {
+            c.report.not_html += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        if header(&f.headers, "tdm-reservation").any(|v| v.trim() == "1") {
+            c.report.tdm_reserved += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        if header(&f.headers, "x-robots-tag").any(robots::forbids_ai) {
+            c.report.ai_opt_out += 1;
+            log(format!("- {key}"))?;
+            continue;
+        }
+        let html = String::from_utf8_lossy(&f.body);
+        let keep = match &cfg.lang_filter {
+            None => true,
+            Some(filter) => match judge(filter, &html) {
+                LangVerdict::Keep(lang) => {
+                    *c.report.by_lang.entry(lang).or_default() += 1;
+                    true
+                }
+                LangVerdict::TooShort => false,
+                LangVerdict::Other => {
+                    // Ni se guarda ni se siguen sus enlaces.
+                    c.report.other_lang += 1;
+                    log(format!("- {key}"))?;
+                    continue;
+                }
+            },
+        };
+        if keep {
+            w.response(&key, f.status, &f.reason, &f.headers, &f.body)?;
+            stored += 1;
+            c.report.stored += 1;
+            log(format!("+ {key}"))?;
+            if stored % 25 == 0 {
+                progress(&format!("{}: {stored} páginas", site.host));
+            }
+        } else {
+            log(format!("- {key}"))?;
+        }
+        for l in links(&html, &u) {
+            let lh = l.host_str().unwrap_or_default().to_ascii_lowercase();
+            if !allowed.contains(&lh) {
+                if keep && !lh.is_empty() {
+                    *c.report.external_hosts.entry(lh).or_default() += 1;
+                }
+                continue;
+            }
+            if !seen.contains(l.as_str()) {
+                queue.push_back((l, 0));
+            }
+        }
+    }
+
+    // Cola pendiente, para reanudar.
+    let left: Vec<&Url> = queue
+        .iter()
+        .map(|(u, _)| u)
+        .filter(|u| !seen.contains(u.as_str()))
+        .collect();
+    if let Some(qp) = &queue_path {
+        let mut qf = fs::File::create(qp)?;
+        for u in &left {
+            writeln!(qf, "{u}")?;
+        }
+    }
+    c.report.queue_left = left.len();
+    Ok(c.report)
+}
+
+/// Rastrea varios sitios, uno por hilo y como mucho `jobs` a la vez.
+pub fn crawl_sites(
+    sites: &[Site],
+    cfg: &Config,
+    out: &Path,
+    jobs: usize,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Vec<Result<SiteReport, String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<SiteReport, String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1).min(sites.len().max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(site) = sites.get(i) else { break };
+                let r =
+                    crawl_site(site, cfg, out, progress).map_err(|e| format!("{}: {e}", site.host));
+                results.lock().unwrap().push((i, r));
+            });
+        }
+    });
+    let mut r = results.into_inner().unwrap();
+    r.sort_by_key(|(i, _)| *i);
+    r.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Hosts que nunca se rastrean, aunque aparezcan enlazados: Wikimedia (se
+/// usan sus volcados), redes sociales y servicios con todo detrás de
+/// registro, buscadores, tiendas, acortadores y alojamiento de código o
+/// ficheros. Se comparan como sufijo de dominio.
+pub const DENY: &[&str] = &[
+    "wikipedia.org",
+    "wikimedia.org",
+    "wiktionary.org",
+    "wikisource.org",
+    "wikibooks.org",
+    "wikiquote.org",
+    "wikinews.org",
+    "wikiversity.org",
+    "wikivoyage.org",
+    "wikidata.org",
+    "mediawiki.org",
+    "facebook.com",
+    "fb.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "t.co",
+    "linkedin.com",
+    "tiktok.com",
+    "youtube.com",
+    "youtu.be",
+    "pinterest.com",
+    "pinterest.es",
+    "reddit.com",
+    "threads.net",
+    "bsky.app",
+    "whatsapp.com",
+    "t.me",
+    "telegram.org",
+    "discord.com",
+    "discord.gg",
+    "snapchat.com",
+    "tumblr.com",
+    "flickr.com",
+    "vimeo.com",
+    "twitch.tv",
+    "spotify.com",
+    "soundcloud.com",
+    "google.com",
+    "google.es",
+    "goo.gl",
+    "g.co",
+    "bing.com",
+    "yahoo.com",
+    "duckduckgo.com",
+    "baidu.com",
+    "yandex.ru",
+    "amazon.com",
+    "amazon.es",
+    "amzn.to",
+    "aliexpress.com",
+    "ebay.com",
+    "ebay.es",
+    "apple.com",
+    "microsoft.com",
+    "live.com",
+    "office.com",
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "archive.org",
+    "bit.ly",
+    "tinyurl.com",
+    "ow.ly",
+    "buff.ly",
+    "dropbox.com",
+    "issuu.com",
+    "scribd.com",
+    "academia.edu",
+    "researchgate.net",
+    "doubleclick.net",
+    "googletagmanager.com",
+    "cloudflare.com",
+    "wa.me",
+    "paypal.com",
+    "change.org",
+    "patreon.com",
+    "medium.com",
+    "substack.com",
+    "blogspot.com",
+    "wordpress.com",
+];
+
+/// Partes de nombre de sitios de piratería conocidos: el host no se
+/// rastrea si contiene alguna.
+pub const PIRACY: &[&str] = &[
+    "libgen",
+    "sci-hub",
+    "scihub",
+    "z-lib",
+    "zlibrary",
+    "annas-archive",
+    "pirate",
+    "1337x",
+    "rutracker",
+    "torrent",
+    "lectulandia",
+    "epublibre",
+    "bookfi",
+    "pdfdrive",
+];
+
+pub fn denied(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if PIRACY.iter().any(|p| h.contains(p)) {
+        return true;
+    }
+    // Dominios reservados (RFC 2606, 6761, 6762) y de Tor.
+    [
+        ".onion",
+        ".example",
+        ".invalid",
+        ".test",
+        ".localhost",
+        ".local",
+        ".internal",
+    ]
+    .iter()
+    .any(|t| h.ends_with(t))
+        || h.parse::<std::net::IpAddr>().is_ok()
+        || !h.contains('.')
+        || DENY
+            .iter()
+            .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Dominio «registrable» aproximado, para no explorar cientos de
+/// subdominios de un mismo sitio: las dos últimas etiquetas, o tres tras un
+/// segundo nivel genérico (`gob.es`, `com.br`, `co.uk`…).
+pub fn base_domain(host: &str) -> String {
+    let h = host.to_ascii_lowercase();
+    let l: Vec<&str> = h.split('.').filter(|s| !s.is_empty()).collect();
+    if l.len() <= 2 {
+        return l.join(".");
+    }
+    let sld = l[l.len() - 2];
+    let generic = matches!(
+        sld,
+        "com"
+            | "org"
+            | "net"
+            | "gob"
+            | "gov"
+            | "edu"
+            | "co"
+            | "ac"
+            | "gouv"
+            | "nom"
+            | "mil"
+            | "int"
+    ) && l[l.len() - 1].len() == 2;
+    let n = if generic { 3 } else { 2 };
+    l[l.len() - n..].join(".")
+}
+
+/// Opciones de la exploración: rastrear los sitios de la lista y, desde lo
+/// que se guarda de ellos, ir descubriendo sitios nuevos.
+#[derive(Debug, Clone)]
+pub struct ExploreOpts {
+    /// Sitios como mucho en total, de la lista y descubiertos.
+    pub max_sites: usize,
+    /// Páginas como mucho de cada sitio descubierto.
+    pub discovered_pages: usize,
+    /// Veces que tiene que estar enlazado un host desde páginas guardadas de
+    /// un sitio para entrar.
+    pub min_links: u32,
+    /// Hosts como mucho de un mismo dominio entre los descubiertos.
+    pub per_domain: usize,
+    /// Sitios a la vez (cada uno va a su ritmo, una petición cada vez).
+    pub jobs: usize,
+}
+
+impl Default for ExploreOpts {
+    fn default() -> Self {
+        Self {
+            max_sites: 2000,
+            discovered_pages: 300,
+            min_links: 2,
+            per_domain: 3,
+            jobs: 16,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ExploreSummary {
+    pub sites_done: usize,
+    pub sites_known: usize,
+    pub pages_stored: u64,
+}
+
+struct ExploreState {
+    queue: VecDeque<Site>,
+    known: HashSet<String>,
+    per_domain: HashMap<String, usize>,
+    active: usize,
+    summary: ExploreSummary,
+    sites_log: fs::File,
+    report_log: fs::File,
+}
+
+fn site_line(s: &Site) -> String {
+    let clean = |x: &str| x.replace(['\t', '\n', '\r'], " ");
+    format!(
+        "{}\t{}\t{}\t{}",
+        s.host,
+        s.max_pages,
+        s.seeds.first().map(String::as_str).unwrap_or(""),
+        clean(&s.reason)
+    )
+}
+
+fn parse_site_line(line: &str) -> Option<Site> {
+    let mut f = line.splitn(4, '\t');
+    let host = f.next()?.to_string();
+    let max_pages = f.next()?.parse().ok()?;
+    let seed = f.next()?.to_string();
+    let reason = f.next()?.to_string();
+    Some(Site {
+        host,
+        seeds: vec![seed],
+        hosts: Vec::new(),
+        max_pages,
+        reason,
+        owner: String::new(),
+        sitemaps: true,
+    })
+}
+
+/// Rastrea `seeds` y los sitios que va descubriendo, hasta
+/// `opts.max_sites`. Todo queda en `out` y se reanuda al relanzar:
+/// `sitios.tsv` (los sitios conocidos, por orden), `HOST.fin` (terminados),
+/// `HOST.visited` y `HOST.queue` (el estado de cada uno) e `informe.jsonl`
+/// (una línea por sitio terminado).
+pub fn explore(
+    seeds: &[Site],
+    cfg: &Config,
+    out: &Path,
+    opts: &ExploreOpts,
+    progress: &(dyn Fn(&str) + Sync),
+) -> io::Result<ExploreSummary> {
+    use std::sync::{Condvar, Mutex};
+    fs::create_dir_all(out)?;
+    let sites_path = out.join("sitios.tsv");
+    let mut known_sites: Vec<Site> = Vec::new();
+    if sites_path.exists() {
+        for line in BufReader::new(fs::File::open(&sites_path)?).lines() {
+            if let Some(s) = parse_site_line(&line?) {
+                known_sites.push(s);
+            }
+        }
+    }
+    let mut sites_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sites_path)?;
+    let report_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out.join("informe.jsonl"))?;
+    // Los sitios de la lista que aún no estaban (la lista puede crecer).
+    let mut known: HashSet<String> = known_sites.iter().map(|s| s.host.clone()).collect();
+    let mut seed_hosts: HashMap<String, Site> = HashMap::new();
+    for s in seeds {
+        seed_hosts.insert(s.host.clone(), s.clone());
+        if known.insert(s.host.clone()) {
+            writeln!(sites_log, "{}", site_line(s))?;
+            known_sites.push(s.clone());
+        }
+    }
+    let mut st = ExploreState {
+        queue: VecDeque::new(),
+        known,
+        per_domain: HashMap::new(),
+        active: 0,
+        summary: ExploreSummary::default(),
+        sites_log,
+        report_log,
+    };
+    for s in known_sites {
+        // La lista manda sobre lo guardado (semillas, hosts, límites).
+        let s = seed_hosts.get(&s.host).cloned().unwrap_or(s);
+        if !seed_hosts.contains_key(&s.host) {
+            *st.per_domain.entry(base_domain(&s.host)).or_default() += 1;
+        }
+        if out.join(format!("{}.fin", host_stem(&s.host))).exists() {
+            st.summary.sites_done += 1;
+        } else {
+            st.queue.push_back(s);
+        }
+    }
+    st.summary.sites_known = st.known.len();
+    progress(&format!(
+        "exploración: {} sitios conocidos, {} terminados, {} pendientes",
+        st.summary.sites_known,
+        st.summary.sites_done,
+        st.queue.len()
+    ));
+
+    let state = Mutex::new(st);
+    let cv = Condvar::new();
+    let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..opts.jobs.max(1) {
+            scope.spawn(|| loop {
+                let site = {
+                    let mut g = state.lock().unwrap();
+                    loop {
+                        if let Some(s) = g.queue.pop_front() {
+                            g.active += 1;
+                            break Some(s);
+                        }
+                        if g.active == 0 {
+                            break None;
+                        }
+                        g = cv.wait(g).unwrap();
+                    }
+                };
+                let Some(site) = site else {
+                    cv.notify_all();
+                    break;
+                };
+                let result = crawl_site(&site, cfg, out, &|m: &str| progress(m));
+                let mut g = state.lock().unwrap();
+                g.active -= 1;
+                match result {
+                    Ok(r) => {
+                        let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), "");
+                        g.summary.sites_done += 1;
+                        g.summary.pages_stored += r.stored;
+                        if let Ok(line) = serde_json::to_string(&r) {
+                            let _ = writeln!(g.report_log, "{line}");
+                        }
+                        // Sitios nuevos: los más enlazados primero.
+                        let mut ext: Vec<(&String, &u32)> = r
+                            .external_hosts
+                            .iter()
+                            .filter(|(_, n)| **n >= opts.min_links)
+                            .collect();
+                        ext.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+                        let mut added = 0;
+                        for (h, n) in ext {
+                            if g.known.len() >= opts.max_sites {
+                                break;
+                            }
+                            if denied(h) || g.known.contains(h.as_str()) {
+                                continue;
+                            }
+                            let d = base_domain(h);
+                            if g.per_domain.get(&d).copied().unwrap_or(0) >= opts.per_domain {
+                                continue;
+                            }
+                            let new = Site {
+                                host: h.clone(),
+                                seeds: vec![format!("https://{h}/")],
+                                hosts: Vec::new(),
+                                max_pages: opts.discovered_pages,
+                                reason: format!("descubierto: {n} enlaces desde {}", site.host),
+                                owner: String::new(),
+                                sitemaps: true,
+                            };
+                            let line = site_line(&new);
+                            if writeln!(g.sites_log, "{line}").is_err() {
+                                break;
+                            }
+                            g.known.insert(h.clone());
+                            *g.per_domain.entry(d).or_default() += 1;
+                            g.queue.push_back(new);
+                            added += 1;
+                        }
+                        g.summary.sites_known = g.known.len();
+                        progress(&format!(
+                            "terminado {}: {} páginas; {} sitios nuevos; van {} de {} sitios, {} páginas",
+                            site.host,
+                            r.stored,
+                            added,
+                            g.summary.sites_done,
+                            g.summary.sites_known,
+                            g.summary.pages_stored
+                        ));
+                    }
+                    Err(e) => {
+                        progress(&format!("error en {}: {e}", site.host));
+                        // Un error de disco para toda la exploración.
+                        if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::PermissionDenied) {
+                            g.queue.clear();
+                            first_err.lock().unwrap().get_or_insert(e);
+                        } else {
+                            let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), "error");
+                            g.summary.sites_done += 1;
+                        }
+                    }
+                }
+                drop(g);
+                cv.notify_all();
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(state.into_inner().unwrap().summary)
+}
+
+/// Ruta de los WARC de un directorio de rastreo, para `batch`.
+pub fn warc_files(out: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = fs::read_dir(out)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".warc.gz"))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_links() {
+        let base = Url::parse("https://e.es/dir/pag.html").unwrap();
+        let html = r##"<a href="/a">A</a> <A HREF='b.html#x'>B</A> <a href=c>C</a>
+            <a rel="nofollow" href="/no">no</a> <a href="#top">t</a>
+            <a href="mailto:x@e.es">m</a> <a href="https://otro.example/z">z</a>
+            <abbr href="/no2">x</abbr> <a href="/q?x=1&amp;y=2">q</a>"##;
+        let l: Vec<String> = links(html, &base)
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(
+            l,
+            [
+                "https://e.es/a",
+                "https://e.es/dir/b.html",
+                "https://e.es/dir/c",
+                "https://otro.example/z",
+                "https://e.es/q?x=1&y=2"
+            ]
+        );
+        let nf = r#"<meta name="robots" content="noindex, nofollow"><a href="/a">a</a>"#;
+        assert!(links(nf, &base).is_empty());
+    }
+
+    #[test]
+    fn sitemap_parsing() {
+        let (l, idx) = sitemap_locs("<urlset><url><loc> https://e.es/a </loc></url><url><loc><![CDATA[https://e.es/b?x=1&amp;y]]></loc></url></urlset>");
+        assert_eq!((l.len(), idx), (2, false));
+        assert_eq!(l[1], "https://e.es/b?x=1&y");
+        assert!(
+            sitemap_locs(
+                "<sitemapindex><sitemap><loc>https://e.es/s1.xml</loc></sitemap></sitemapindex>"
+            )
+            .1
+        );
+    }
+
+    #[test]
+    fn tdmrep_first_match_wins() {
+        let rules: Vec<TdmRule> = serde_json::from_str(
+            r#"[{"location":"/libre/*","tdm-reservation":0},{"location":"/*","tdm-reservation":1,"tdm-policy":"https://e.es/p.json"}]"#,
+        )
+        .unwrap();
+        assert!(!tdm_reserved(&rules, "/libre/x"));
+        assert!(tdm_reserved(&rules, "/otra"));
+        assert!(!tdm_reserved(&[], "/x"));
+    }
+
+    #[test]
+    fn extensions() {
+        assert!(skip_by_extension(
+            &Url::parse("https://e.es/a/foto.JPG").unwrap()
+        ));
+        assert!(!skip_by_extension(
+            &Url::parse("https://e.es/a/pagina").unwrap()
+        ));
+        assert!(!skip_by_extension(
+            &Url::parse("https://e.es/v1.2/").unwrap()
+        ));
+    }
+
+    #[test]
+    fn site_list() {
+        let d = std::env::temp_dir().join(format!("ac-sites-{}.toml", std::process::id()));
+        fs::write(
+            &d,
+            "[[site]]\nhost = \"e.es\"\nseeds = [\"https://e.es/\"]\nreason = \"prueba\"\n",
+        )
+        .unwrap();
+        let s = load_sites(&d).unwrap();
+        assert_eq!((s[0].max_pages, s[0].sitemaps), (1000, true));
+        fs::write(
+            &d,
+            "[[site]]\nhost = \"e.es\"\nseeds = [\"https://e.es/\"]\nreason = \"\"\n",
+        )
+        .unwrap();
+        assert!(load_sites(&d).is_err());
+        fs::remove_file(&d).unwrap();
+    }
+}

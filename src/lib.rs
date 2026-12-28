@@ -14,12 +14,15 @@
 //! - [`batch`]: muchos WARC en paralelo, reanudable y repartible entre máquinas.
 //! - [`remote`]: WARC por HTTP, en streaming y reanudable.
 //! - [`wiki`]: texto de Wikipedia (CirrusSearch) para entrenar el detector.
+//! - [`crawl`]: rastreador dirigido (lista de sitios, robots.txt, TDMRep).
+//! - [`warcwriter`]: escritura de WARC propios.
 //! - [`globaldedup`]: deduplicación global por bandas de lo que deja `batch`.
 //!
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
 
 pub mod batch;
 pub mod content;
+pub mod crawl;
 pub mod dedup;
 pub mod extract;
 pub mod globaldedup;
@@ -32,6 +35,7 @@ pub mod remote;
 pub mod robots;
 pub mod shards;
 pub mod warc;
+pub mod warcwriter;
 pub mod wiki;
 
 /// Token de producto con el que se identifica el rastreador en robots.txt.
