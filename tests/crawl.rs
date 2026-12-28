@@ -264,6 +264,8 @@ fn discovery_filters() {
     assert!(!crawl::denied("www.cervantesvirtual.com"));
     assert!(!crawl::denied("notx.com"));
     assert!(crawl::denied("otro.example"));
+    assert!(crawl::denied("admin.20minutos.es"));
+    assert!(!crawl::denied("www.mail-archive.com"));
     assert_eq!(crawl::base_domain("blog.ejemplo.es"), "ejemplo.es");
     assert_eq!(crawl::base_domain("www.sede.gob.es"), "sede.gob.es");
     assert_eq!(crawl::base_domain("noticias.uol.com.br"), "uol.com.br");

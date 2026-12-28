@@ -292,6 +292,9 @@ pub struct SiteReport {
     pub skipped_ext: u64,
     /// Páginas en lenguas que no se buscan (con filtro de lengua).
     pub other_lang: u64,
+    /// Páginas con muy poco texto para decidir la lengua: no se guardan,
+    /// pero se siguen sus enlaces.
+    pub too_short: u64,
     /// Páginas guardadas por lengua (con filtro de lengua).
     pub by_lang: std::collections::BTreeMap<String, u64>,
     /// Hosts de fuera del sitio enlazados desde páginas guardadas, con
@@ -632,14 +635,20 @@ pub fn crawl_site_into(
         }
     };
 
+    // Peticiones de páginas (sin robots.txt, tdmrep.json ni sitemaps).
+    let mut pages_fetched = 0usize;
+    // Semillas y adonde redirigen: un sitio que se ha mudado de dominio
+    // (ccma.cat -> 3cat.cat) se sigue en el nuevo.
+    let mut seed_keys: HashSet<String> = seeds.iter().map(|s| s.as_str().to_string()).collect();
     while stored < site.max_pages {
         // Un sitio que casi no da páginas útiles (otra lengua, todo
-        // reservado, todo errores) se deja pronto: no más de 3 peticiones por
-        // página que se podría guardar, y se abandona si las 50 primeras no
-        // dan ninguna.
-        let fetched = c.report.requests as usize;
-        if fetched >= site.max_pages * 3 + 20 || (fetched >= 50 && stored == stored_before) {
-            c.report.gave_up = fetched >= 50 && stored == stored_before;
+        // reservado, todo errores) se deja pronto: no más de 3 páginas pedidas
+        // por página que se podría guardar, y se abandona si las 30 primeras
+        // no dan ninguna.
+        if pages_fetched >= site.max_pages * 3 + 20
+            || (pages_fetched >= 30 && stored == stored_before)
+        {
+            c.report.gave_up = pages_fetched >= 30 && stored == stored_before;
             break;
         }
         let Some((u, attempt)) = queue.pop_front() else {
@@ -675,6 +684,7 @@ pub fn crawl_site_into(
             log(format!("- {key}"))?;
             continue;
         }
+        pages_fetched += 1;
         let f = match c.get(&key) {
             Ok(f) => f,
             Err(e) => {
@@ -694,10 +704,9 @@ pub fn crawl_site_into(
                         // Una semilla que redirige a otro host del mismo
                         // dominio (es.x.org -> www.x.org/es) lo añade al sitio.
                         if let Some(nh) = nu.host_str().map(str::to_ascii_lowercase) {
-                            if seeds.iter().any(|s| s.as_str() == key)
-                                && base_domain(&nh) == base_domain(&host)
-                            {
+                            if seed_keys.contains(&key) && !denied(&nh) {
                                 allowed.insert(nh);
+                                seed_keys.insert(canon(nu.clone()).to_string());
                             }
                         }
                         queue.push_front((canon(nu), 0));
@@ -751,7 +760,10 @@ pub fn crawl_site_into(
                     *c.report.by_lang.entry(lang).or_default() += 1;
                     true
                 }
-                LangVerdict::TooShort => false,
+                LangVerdict::TooShort => {
+                    c.report.too_short += 1;
+                    false
+                }
                 LangVerdict::Other => {
                     // Ni se guarda ni se siguen sus enlaces.
                     c.report.other_lang += 1;
@@ -966,8 +978,31 @@ pub const PIRACY: &[&str] = &[
     "pdfdrive",
 ];
 
+/// Subdominios de administración o acceso, que no tienen texto público.
+pub const PRIVATE_PREFIXES: &[&str] = &[
+    "admin.",
+    "login.",
+    "accounts.",
+    "account.",
+    "auth.",
+    "sso.",
+    "intranet.",
+    "webmail.",
+    "mail.",
+    "correo.",
+    "cpanel.",
+    "panel.",
+    "backoffice.",
+    "cms.",
+    "secure.",
+    "vpn.",
+];
+
 pub fn denied(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if PRIVATE_PREFIXES.iter().any(|p| h.starts_with(p)) {
+        return true;
+    }
     if PIRACY.iter().any(|p| h.contains(p)) {
         return true;
     }
@@ -1066,11 +1101,11 @@ struct ExploreState {
 }
 
 /// ¿Se vuelve a intentar un sitio terminado? Sí si no se pudo leer su
-/// robots.txt, o si lo dejó una versión anterior (`.fin` vacío) sin guardar
-/// ninguna página.
+/// robots.txt, o si lo dejó una versión anterior (`.fin` vacío u `ok 0`) sin
+/// guardar ninguna página.
 fn retry_site(mark: &str, visited: &Path) -> bool {
     let mark = mark.trim();
-    if mark == "sin-acceso" {
+    if mark == "sin-acceso" || mark == "ok 0" {
         return true;
     }
     if !mark.is_empty() {
@@ -1218,6 +1253,11 @@ pub fn explore(
                     Ok(r) => {
                         let mark = if r.stored == 0 && !r.unreachable_hosts.is_empty() {
                             "sin-acceso".to_string()
+                        } else if r.stored == 0 {
+                            // Con «ok 0» lo dejaba una versión anterior, que
+                            // contaba los sitemaps al decidir abandonar: esos
+                            // se reintentan una vez; «vacío» ya no.
+                            "vacío".to_string()
                         } else {
                             format!("ok {}", r.stored)
                         };
