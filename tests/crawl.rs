@@ -255,6 +255,64 @@ fn crawls_a_site_with_all_rules() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// Un rastreo cortado antes de guardar la cola (cierre de la ventana) se
+/// reanuda con los enlaces de las páginas ya guardadas, sin volver a pedirlas.
+#[test]
+fn resumes_without_queue_file() {
+    let (base, log) = serve();
+    let out = std::env::temp_dir().join(format!("ac-crawl-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let host = url::Url::parse(&base)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    let mut site = Site {
+        host,
+        seeds: vec![format!("{base}/")],
+        hosts: vec![],
+        max_pages: 1,
+        reason: "prueba".into(),
+        owner: String::new(),
+        sitemaps: false,
+    };
+    let cfg = Config {
+        contact: "pruebas@example.org".into(),
+        min_delay: Duration::from_millis(1),
+        max_page_bytes: 1 << 20,
+        timeout: Duration::from_secs(5),
+        lang_filter: None,
+    };
+    let opts = ExploreOpts {
+        max_sites: 10,
+        jobs: 1,
+        ..ExploreOpts::default()
+    };
+    crawl::explore(std::slice::from_ref(&site), &cfg, &out, &opts, &|_| {}).unwrap();
+    assert_eq!(stored_paths(&out), ["/"]);
+    // Como si el proceso se hubiera cortado: sin .fin ni .queue.
+    let stem = crawl::host_stem(&site.host);
+    std::fs::remove_file(out.join(format!("{stem}.fin"))).unwrap();
+    std::fs::remove_file(out.join(format!("{stem}.queue"))).unwrap();
+    let before = log.lock().unwrap().len();
+    site.max_pages = 100;
+    crawl::explore(std::slice::from_ref(&site), &cfg, &out, &opts, &|_| {}).unwrap();
+    let paths = stored_paths(&out);
+    assert!(
+        paths.contains(&"/a".to_string()) && paths.contains(&"/b".to_string()),
+        "{paths:?}"
+    );
+    // La portada no se vuelve a pedir.
+    let asked: Vec<String> = log.lock().unwrap()[before..].to_vec();
+    assert!(!asked.iter().any(|p| p == "/"), "{asked:?}");
+    let fin = std::fs::read_to_string(out.join(format!("{stem}.fin"))).unwrap();
+    assert!(
+        fin.starts_with("ok ") && fin != "ok 0" && fin != "ok 1",
+        "{fin}"
+    );
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
 #[test]
 fn discovery_filters() {
     assert!(crawl::denied("es.wikipedia.org"));
