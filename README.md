@@ -46,6 +46,10 @@ target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
 target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,fr,it
 
+# Pares imagen-texto (alt y figcaption) de los WARC, para la etapa multimodal
+target/release/auralis-crawl pairs --out pares.jsonl.gz --list lista-warc.txt \
+    --langid idioma.alid --lang es,en,pt,ca,fr,it
+
 # Contenido principal de una página, y por qué se descarta cada bloque
 target/release/auralis-crawl html pagina.html --all
 

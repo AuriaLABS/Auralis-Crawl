@@ -362,6 +362,29 @@ máquina, no eludir medidas técnicas, excluir dominios piratas). Antes de
 publicar un modelo entrenado con datos rastreados hay que revisarlas con
 quien se ocupe de los aspectos legales.
 
+## Pares imagen-texto (`pairs`), para C4
+
+Primer paso de los datos multimodales: de las páginas HTML de los WARC (de
+Common Crawl o del rastreo propio), cada imagen con el texto que la describe,
+su `alt` o el `<figcaption>` de su `<figure>` (el pie manda si es bueno). No se
+descargan imágenes: queda la URL, el texto, la página, la licencia que declara
+la página (`rel="license"`), la lengua, el tamaño y la fecha, en JSONL.
+
+- Se respetan `noai`, `noimageai`, `notrain` y `noml` (cabecera o `<meta>`) y
+  las reservas TDM: la página entera queda fuera.
+- Fuera `data:`, SVG, GIF, iconos (menos de 128 px, o logo, icon, avatar…
+  en el nombre) y textos que no describen: menos de 4 palabras o más de 80,
+  nombres de fichero, «foto», «logo», listas de etiquetas, «pulse para…».
+- Lengua del texto con el modelo de 23 lenguas; por debajo de 8 palabras
+  manda el `<html lang>` de la página. Datos personales borrados. Sin
+  repetidos (misma imagen o mismo texto).
+
+Con las 1895 páginas de la primera prueba del rastreo: 20 913 imágenes y 1172
+pares (es 1048, ca 93, en 16, pt 11), un 9 % de páginas con `noai` o reserva
+TDM. Solo 8 pares vienen de páginas que declaran licencia: la licencia de cada
+imagen hay que comprobarla al descargarla, que es el paso siguiente (con las
+mismas reglas que el rastreo: robots.txt del host de la imagen, ritmo y TDM).
+
 ## Formato de salida
 
 Un JSON por línea:
