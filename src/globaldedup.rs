@@ -143,8 +143,15 @@ pub fn run(
         Some((d, n)) => Some(ShardWriter::create(d, n)?),
         None => None,
     };
-    let mut jw = match jsonl {
-        Some(p) => Some(BufWriter::new(File::create(p)?)),
+    // Con un nombre acabado en .gz, el JSONL sale comprimido.
+    let mut jw: Option<JsonlOut> = match jsonl {
+        Some(p) if p.to_string_lossy().ends_with(".gz") => {
+            Some(JsonlOut::Gz(flate2::write::GzEncoder::new(
+                BufWriter::new(File::create(p)?),
+                flate2::Compression::best(),
+            )))
+        }
+        Some(p) => Some(JsonlOut::Plain(BufWriter::new(File::create(p)?))),
         None => None,
     };
     let mut report = Report {
@@ -198,10 +205,32 @@ pub fn run(
     if let Some(w) = sw {
         w.finish()?;
     }
-    if let Some(mut w) = jw {
-        w.flush()?;
+    match jw {
+        Some(JsonlOut::Plain(mut w)) => w.flush()?,
+        Some(JsonlOut::Gz(w)) => w.finish()?.flush()?,
+        None => {}
     }
     Ok(report)
+}
+
+enum JsonlOut {
+    Plain(BufWriter<File>),
+    Gz(flate2::write::GzEncoder<BufWriter<File>>),
+}
+
+impl Write for JsonlOut {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            JsonlOut::Plain(w) => w.write(b),
+            JsonlOut::Gz(w) => w.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            JsonlOut::Plain(w) => w.flush(),
+            JsonlOut::Gz(w) => w.flush(),
+        }
+    }
 }
 
 #[cfg(test)]

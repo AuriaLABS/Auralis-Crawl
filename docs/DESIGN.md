@@ -344,6 +344,14 @@ Reglas, que el código hace cumplir y no se pueden desactivar por opción:
 - **Procedencia**: cada respuesta HTML se guarda en WARC 1.1 propio
   (`HOST-NNNNN.warc.gz`, con `warcinfo`, fecha, URL, cabeceras y sha256 del
   cuerpo); `batch` y `dedup` lo procesan igual que Common Crawl.
+- **Compacto**: antes de guardar se quitan del HTML `script`, `style`, `svg`
+  y demás elementos sin texto, comentarios, atributos de presentación o de
+  JavaScript y espacios repetidos (`compact.rs`). Con 1895 páginas reales el
+  WARC pasa de 22,4 KB a 9,7 KB por página (un 57 % menos) y lo extraído
+  (texto, título, lengua, metas robots y TDM, contenido principal) es igual en
+  todas (`examples/compactcheck.rs`). El registro lo marca con
+  `WARC-Auralis-Compacted: html` y guarda la longitud y el sha256 del
+  original. `dedup --out X.jsonl.gz` escribe la procedencia comprimida.
 - **Reanudable**: `sitios.tsv` (sitios conocidos), `HOST.visited`,
   `HOST.queue` y `HOST.fin` por sitio; al relanzar sigue donde lo dejó. Cada
   sitio terminado deja una línea en `informe.jsonl` con sus cifras.

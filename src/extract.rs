@@ -432,8 +432,9 @@ pub fn html_blocks(src: &str) -> (Page, Vec<Block>) {
                 .unwrap_or(bytes.len());
             continue;
         }
-        let close = match src[i..].find('>') {
-            Some(p) => i + p,
+        // Un `>` dentro de un atributo entrecomillado no cierra la etiqueta.
+        let close = match crate::compact::tag_end_opt(bytes, i) {
+            Some(e) => e - 1,
             None => break,
         };
         let tag = &src[i + 1..close];
@@ -668,5 +669,13 @@ mod tests {
     #[test]
     fn unknown_entities_survive() {
         assert_eq!(decode_entities("a &foo; b & c &amp;"), "a &foo; b & c &");
+    }
+
+    #[test]
+    fn gt_inside_quoted_attribute_does_not_close_the_tag() {
+        let (p, _) = html_blocks(
+            "<body><p>Antes <img alt=\"una foto > de la\nplaza\" class=\"x\"> después</p></body>",
+        );
+        assert_eq!(p.text.trim(), "Antes después");
     }
 }

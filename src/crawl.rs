@@ -27,6 +27,7 @@ use crate::robots::{self, Robots};
 use crate::warcwriter::WarcWriter;
 use crate::USER_AGENT_PRODUCT;
 use serde::Deserialize;
+use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -760,7 +761,37 @@ pub fn crawl_site_into(
             },
         };
         if keep {
-            w.response(&key, f.status, &f.reason, &f.headers, &f.body)?;
+            // Se guarda el HTML compactado (sin scripts, estilos ni atributos
+            // que la extracción no usa): el WARC ocupa la mitad y el texto
+            // extraído es el mismo.
+            let small = crate::compact::compact_html(&f.body);
+            let mut headers: Vec<(String, String)> = f
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    !["content-length", "transfer-encoding", "content-encoding"]
+                        .iter()
+                        .any(|h| k.eq_ignore_ascii_case(h))
+                })
+                .cloned()
+                .collect();
+            headers.push(("Content-Length".into(), small.len().to_string()));
+            let original: String = sha2::Sha256::digest(&f.body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            w.response_with(
+                &key,
+                f.status,
+                &f.reason,
+                &headers,
+                &small,
+                &[
+                    ("WARC-Auralis-Compacted", "html".into()),
+                    ("WARC-Auralis-Original-Length", f.body.len().to_string()),
+                    ("WARC-Auralis-Original-Digest", format!("sha256:{original}")),
+                ],
+            )?;
             stored += 1;
             c.report.stored += 1;
             log(format!("+ {key}"))?;
