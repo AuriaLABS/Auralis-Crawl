@@ -45,6 +45,9 @@ pub struct FileReport {
     pub quality_fails: BTreeMap<String, u64>,
     pub by_lang: BTreeMap<String, u64>,
     pub pii: u64,
+    /// Líneas de aviso (cookies, JavaScript, derechos) quitadas.
+    #[serde(default)]
+    pub notices_removed: u64,
     pub seconds: f64,
 }
 
@@ -189,6 +192,7 @@ pub fn process_file(
             .collect(),
         by_lang: pipe.by_lang.clone(),
         pii: pipe.pii.total() as u64,
+        notices_removed: pipe.notices_removed,
         seconds: start.elapsed().as_secs_f64(),
     };
     let tmp_done = with_ext(work, &stem, "done.tmp");
