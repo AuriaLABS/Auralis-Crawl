@@ -8,7 +8,7 @@ use auralis_crawl::langid::{self, Model, Trainer};
 use auralis_crawl::pipeline::{Config, Pipeline};
 use auralis_crawl::robots::Robots;
 use auralis_crawl::shards::ShardWriter;
-use auralis_crawl::{warc, USER_AGENT_PRODUCT};
+use auralis_crawl::{remote, warc, USER_AGENT_PRODUCT};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -27,12 +27,16 @@ uso:
       N shards de texto en el formato de Auralis con su shards.tsv. El informe
       sale por stderr.
 
-  auralis-crawl batch --work-dir DIR [--jobs N] [--list RUTAS.txt] [--worker I/N]
-                      [opciones del pipeline de warc] [WARC...]
+  auralis-crawl batch --work-dir DIR [--jobs N] [--list RUTAS[.gz]] [--base-url URL]
+                      [--worker I/N] [opciones del pipeline de warc] [WARC|URL...]
       Procesa muchos WARC en paralelo. Por cada uno deja en DIR un .jsonl, un
       .sig (claves MinHash) y un .done; al relanzar salta los terminados.
-      --list lee las rutas de un fichero (una por línea); --worker I/N toma la
-      parte I (desde 0) de N, para repartir la lista entre máquinas.
+      Las entradas pueden ser URL: se leen en streaming y se reanudan si la
+      conexión se corta. --list lee las rutas de un fichero, una por línea (o
+      un warc.paths.gz de Common Crawl, con --base-url
+      https://data.commoncrawl.org/); --worker I/N toma la parte I (desde 0)
+      de N, para repartir la lista entre máquinas. --jobs es también el número
+      de descargas simultáneas.
   auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan.
@@ -335,6 +339,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
     let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut list: Option<String> = None;
     let mut worker: Option<(usize, usize)> = None;
+    let mut base_url: Option<String> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -342,6 +347,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             "--work-dir" => work = Some(need(&mut it, a)?.into()),
             "--jobs" => jobs = num(need(&mut it, a)?, a)?,
             "--list" => list = Some(need(&mut it, a)?.clone()),
+            "--base-url" => base_url = Some(need(&mut it, a)?.clone()),
             "--worker" => {
                 let v = need(&mut it, a)?;
                 let (i, n) = v
@@ -360,12 +366,22 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
     }
     let work = work.ok_or("falta --work-dir")?;
     if let Some(l) = &list {
-        let text = std::fs::read_to_string(l).map_err(|e| format!("{l}: {e}"))?;
+        let raw = std::fs::read(l).map_err(|e| format!("{l}: {e}"))?;
+        // Common Crawl publica la lista como warc.paths.gz.
+        let text = if l.ends_with(".gz") {
+            let mut s = String::new();
+            flate2::read::MultiGzDecoder::new(&raw[..])
+                .read_to_string(&mut s)
+                .map_err(|e| format!("{l}: {e}"))?;
+            s
+        } else {
+            String::from_utf8(raw).map_err(|e| format!("{l}: {e}"))?
+        };
         inputs.extend(
             text.lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.starts_with('#'))
-                .map(PathBuf::from),
+                .map(|s| PathBuf::from(remote::resolve(s, base_url.as_deref()))),
         );
     }
     if let Some((i, n)) = worker {
@@ -376,8 +392,11 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
     }
     let model = model_for(&cfg, model_path.as_deref())?;
     let start = std::time::Instant::now();
-    let r = batch::run(&inputs, &work, jobs, &cfg, model, |m| eprintln!("{m}"))
-        .map_err(|e| e.to_string())?;
+    let fetcher = Arc::new(remote::Fetcher::default());
+    let r = batch::run_with(&inputs, &work, jobs, &cfg, model, fetcher, |m| {
+        eprintln!("{m}")
+    })
+    .map_err(|e| e.to_string())?;
     let kept: u64 = r.processed.iter().map(|f| f.kept).sum();
     let records: u64 = r.processed.iter().map(|f| f.records).sum();
     eprintln!(

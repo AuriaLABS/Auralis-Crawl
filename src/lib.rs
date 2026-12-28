@@ -12,6 +12,7 @@
 //! - [`shards`]: salida en el formato de los corpus de Auralis.
 //! - [`pipeline`]: de un registro WARC a un documento con procedencia.
 //! - [`batch`]: muchos WARC en paralelo, reanudable y repartible entre máquinas.
+//! - [`remote`]: WARC por HTTP, en streaming y reanudable.
 //! - [`globaldedup`]: deduplicación global por bandas de lo que deja `batch`.
 //!
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
@@ -26,6 +27,7 @@ pub mod langid;
 pub mod pii;
 pub mod pipeline;
 pub mod quality;
+pub mod remote;
 pub mod robots;
 pub mod shards;
 pub mod warc;

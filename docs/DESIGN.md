@@ -46,6 +46,7 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Salida en shards para `auralis dataset build` | hecho | `shards` |
 | Filtro de calidad aprendido | pendiente | — |
 | Muchos WARC en paralelo, reanudable y repartible entre máquinas | hecho | `batch` |
+| WARC por HTTP en streaming, reanudable tras cortes (Common Crawl) | hecho; sin probar contra data.commoncrawl.org | `remote` |
 | Deduplicación global por bandas entre ficheros, directorios y máquinas | hecho; una máquina hasta ~4 000 M de documentos | `globaldedup` |
 
 ### Identificación de idioma
@@ -192,9 +193,11 @@ Un volcado de Common Crawl son unos 90 000 WARC. El flujo para la red de
 máquinas de confianza ([ADR 0003](https://github.com/AuriaLABS/Auralis/blob/main/docs/adr/0003-trusted-network.md)):
 
 ```sh
-# En cada máquina k de N, con la misma lista de rutas:
-auralis-crawl batch --list warc.paths --worker k/N --jobs 16 \
-    --langid c2.alid --lang es,pt,ca,en,fr,it --work-dir trabajo-k
+# La lista de un volcado (unos 90 000 WARC):
+#   https://data.commoncrawl.org/crawl-data/CC-MAIN-AAAA-SS/warc.paths.gz
+# En cada máquina k de N, con la misma lista:
+auralis-crawl batch --list warc.paths.gz --base-url https://data.commoncrawl.org/ \
+    --worker k/N --jobs 8 --langid c2.alid --lang es,pt,ca,en,fr,it --work-dir trabajo-k
 
 # Después, en una máquina con los directorios de todas:
 auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 ...
@@ -233,6 +236,32 @@ sin comprimir) y 100 de ellas copiadas con otra URL en otro fichero:
 Unos 75 MB por segundo y por núcleo sin modelo de idioma. Un WARC de Common
 Crawl (≈ 1 GB comprimido, ≈ 4–5 GB de registros) tardaría así alrededor de
 un minuto por núcleo: unas 1 500 horas de núcleo por volcado.
+
+### Lectura remota
+
+Las entradas de `batch` pueden ser URL. `remote::ResumableReader` las lee en
+streaming, así que el WARC no se guarda en disco: solo quedan el `.jsonl`,
+el `.sig` y el `.done`. Si la conexión se corta o el servidor responde 429 o
+5xx, espera (1 s, 2 s, 4 s… hasta 60 s, o lo que diga `Retry-After`) y vuelve
+a pedir desde el byte en que iba con `Range`. La reanudación es en bytes
+comprimidos, por debajo del descompresor gzip, que no nota el corte. Si el
+servidor ignora `Range`, descarta los bytes ya leídos. 404, 403 y demás 4xx
+son definitivos. El contador de intentos vuelve a cero tras cada MB leído sin
+error, así que una descarga larga aguanta muchos cortes separados. Si un WARC
+falla del todo, queda sin `.done` y se reintenta al relanzar.
+
+Se identifica como `AuralisCrawl/<versión> (+https://github.com/AuriaLABS/Auralis-Crawl)`.
+Common Crawl pide no abrir demasiadas conexiones a la vez: cada hilo de
+`batch` es una descarga, así que con `--jobs` se controlan las dos cosas.
+Con más núcleos que ancho de banda, mejor pocos hilos por máquina y más
+máquinas.
+
+Probado con un servidor local que responde 503, corta la conexión al 40 % e
+ignora `Range`: los bytes leídos son idénticos al fichero y `batch` da los
+mismos documentos y firmas que con el fichero local. Con `python -m
+http.server` y una `warc.paths.gz` de rutas relativas, los 8 WARC de prueba dan
+las mismas firmas que en local. No se ha probado contra
+data.commoncrawl.org: este entorno no llega a ese servidor.
 
 Para pasar de unos 400 M de documentos hay que repartir también `dedup`:
 cada máquina se queda con las claves cuyo hash le toca y después se unen los

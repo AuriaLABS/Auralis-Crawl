@@ -13,12 +13,16 @@
 //! terminar, así que un corte nunca deja un resultado a medias. Al volver a
 //! lanzar, los WARC con `.done` se saltan.
 //!
+//! Una entrada puede ser una ruta local o una URL (`https://…`), que se lee
+//! en streaming con [`crate::remote`]: el WARC no llega a guardarse en disco.
+//!
 //! La salida de cada WARC solo depende de ese WARC: el resultado es el mismo
 //! con 1 hilo o con 64, y en una máquina o repartido entre varias.
 
 use crate::dedup;
 use crate::langid::Model;
 use crate::pipeline::{Config, Pipeline, Skip};
+use crate::remote::{self, Fetcher};
 use crate::warc;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -133,6 +137,7 @@ pub fn process_file(
     work: &Path,
     cfg: &Config,
     model: Option<Arc<Model>>,
+    fetcher: &Arc<Fetcher>,
 ) -> Result<FileReport, String> {
     let start = std::time::Instant::now();
     let stem = stem(input);
@@ -148,7 +153,11 @@ pub fn process_file(
     );
     let mut keys: Vec<Vec<u64>> = Vec::new();
     let mut records = 0u64;
-    let reader = warc::open(input).map_err(|e| format!("{name}: {e}"))?;
+    let reader = if remote::is_url(&name) {
+        warc::open_url(&name, fetcher.clone())
+    } else {
+        warc::open(input).map_err(|e| format!("{name}: {e}"))?
+    };
     for rec in reader {
         let rec = rec.map_err(|e| format!("{name}: registro {records}: {e}"))?;
         records += 1;
@@ -221,6 +230,27 @@ pub fn run(
     model: Option<Arc<Model>>,
     progress: impl Fn(&str) + Sync,
 ) -> io::Result<BatchReport> {
+    run_with(
+        inputs,
+        work,
+        jobs,
+        cfg,
+        model,
+        Arc::new(Fetcher::default()),
+        progress,
+    )
+}
+
+/// Como [`run`], con un [`Fetcher`] propio para las entradas que son URL.
+pub fn run_with(
+    inputs: &[PathBuf],
+    work: &Path,
+    jobs: usize,
+    cfg: &Config,
+    model: Option<Arc<Model>>,
+    fetcher: Arc<Fetcher>,
+    progress: impl Fn(&str) + Sync,
+) -> io::Result<BatchReport> {
     fs::create_dir_all(work)?;
     // Dos WARC con el mismo nombre se pisarían.
     let mut seen = BTreeMap::new();
@@ -252,7 +282,7 @@ pub fn run(
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(input) = pending.get(i) else { break };
-                let r = process_file(input, work, cfg, model.clone());
+                let r = process_file(input, work, cfg, model.clone(), &fetcher);
                 let mut res = results.lock().unwrap();
                 match r {
                     Ok(rep) => {
