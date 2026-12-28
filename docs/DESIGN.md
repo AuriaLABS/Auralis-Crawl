@@ -352,6 +352,9 @@ Reglas, que el código hace cumplir y no se pueden desactivar por opción:
   todas (`examples/compactcheck.rs`). El registro lo marca con
   `WARC-Auralis-Compacted: html` y guarda la longitud y el sha256 del
   original. `dedup --out X.jsonl.gz` escribe la procedencia comprimida.
+- **Estado a la vista**: `estado.txt`, reescrito cada minuto, resume páginas,
+  tamaño, sitios, ritmo de la tanda, lenguas y por qué hay sitios sin páginas
+  (`auralis-crawl estado DIR` imprime lo mismo).
 - **Reanudable**: `sitios.tsv` (sitios conocidos), `HOST.visited`,
   `HOST.queue` y `HOST.fin` por sitio; al relanzar sigue donde lo dejó. Cada
   sitio terminado deja una línea en `informe.jsonl` con sus cifras.

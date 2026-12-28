@@ -24,6 +24,7 @@
 
 use crate::langid::Model;
 use crate::robots::{self, Robots};
+use crate::status;
 use crate::warcwriter::WarcWriter;
 use crate::USER_AGENT_PRODUCT;
 use serde::Deserialize;
@@ -1327,9 +1328,28 @@ pub fn explore(
     let state = Mutex::new(st);
     let cv = Condvar::new();
     let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    let pages_at_start = status::count_pages(out);
     std::thread::scope(|scope| {
+        // estado.txt cada minuto, para mirar cómo va sin parar nada.
+        scope.spawn(|| {
+            let mut last = Instant::now() - Duration::from_secs(3600);
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                if last.elapsed() >= Duration::from_secs(60) {
+                    let active = state
+                        .lock()
+                        .map(|g| (g.active, g.queue.len()))
+                        .unwrap_or((0, 0));
+                    let _ = status::write(out, started, pages_at_start, active.0, active.1);
+                    last = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let mut workers = Vec::new();
         for _ in 0..opts.jobs.max(1) {
-            scope.spawn(|| loop {
+            workers.push(scope.spawn(|| loop {
                 let site = {
                     let mut g = state.lock().unwrap();
                     loop {
@@ -1430,9 +1450,14 @@ pub fn explore(
                 }
                 drop(g);
                 cv.notify_all();
-            });
+            }));
         }
+        for w in workers {
+            let _ = w.join();
+        }
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
     });
+    let _ = status::write(out, started, pages_at_start, 0, 0);
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
