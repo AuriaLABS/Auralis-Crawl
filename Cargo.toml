@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Procesado de WARC y rastreo dirigido para construir los corpus de Auralis"
-license = "MIT"
+license = "AGPL-3.0-only"
 repository = "https://github.com/AuriaLABS/Auralis-Crawl"
 
 [dependencies]
