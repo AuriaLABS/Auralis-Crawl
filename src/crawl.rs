@@ -298,6 +298,10 @@ pub struct SiteReport {
     #[serde(skip)]
     pub external_hosts: HashMap<String, u32>,
     pub unreachable_hosts: Vec<String>,
+    /// Por qué no se pudo leer el robots.txt de cada host inalcanzable.
+    pub unreachable_reasons: Vec<String>,
+    /// Respuestas por código HTTP (solo de páginas, no de robots.txt).
+    pub http_status: std::collections::BTreeMap<u16, u64>,
     pub queue_left: usize,
     /// Se dejó porque las primeras peticiones no dieron ninguna página útil.
     pub gave_up: bool,
@@ -370,20 +374,51 @@ impl Crawler<'_> {
         })
     }
 
+    /// `get` siguiendo hasta 5 redirecciones (para robots.txt y
+    /// tdmrep.json, no para páginas).
+    fn get_following(&mut self, url: &str) -> Result<Fetched, String> {
+        let mut u = Url::parse(url).map_err(|e| e.to_string())?;
+        for _ in 0..5 {
+            // Un fallo de red se reintenta una vez, pasados unos segundos.
+            let f = match self.get(u.as_str()) {
+                Ok(f) => f,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_secs(5).min(self.cfg.timeout));
+                    self.get(u.as_str())?
+                }
+            };
+            if !matches!(f.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(f);
+            }
+            let Some(loc) = header(&f.headers, "location").next() else {
+                return Ok(f);
+            };
+            u = u.join(loc).map_err(|e| e.to_string())?;
+        }
+        Err("demasiadas redirecciones".into())
+    }
+
     fn host_info(&mut self, u: &Url) -> bool {
         let host = u.host_str().unwrap_or_default().to_string();
         if self.hosts.contains_key(&host) {
             return self.hosts[&host].robots.is_some();
         }
         let origin = u.origin().ascii_serialization();
-        let robots = match self.get(&format!("{origin}/robots.txt")) {
-            Ok(f) if f.status == 200 => Some(Robots::parse(&String::from_utf8_lossy(&f.body))),
-            Ok(f) if (400..500).contains(&f.status) => Some(Robots::default()),
-            _ => None,
+        // RFC 9309: se siguen hasta 5 redirecciones del robots.txt.
+        let robots = match self.get_following(&format!("{origin}/robots.txt")) {
+            Ok(f) if f.status == 200 => Ok(Robots::parse(&String::from_utf8_lossy(&f.body))),
+            Ok(f) if (400..500).contains(&f.status) => Ok(Robots::default()),
+            Ok(f) => Err(format!("robots.txt: HTTP {}", f.status)),
+            Err(e) => Err(format!("robots.txt: {e}")),
         };
-        if robots.is_none() {
-            self.report.unreachable_hosts.push(host.clone());
-        }
+        let robots = match robots {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.report.unreachable_hosts.push(host.clone());
+                self.report.unreachable_reasons.push(format!("{host}: {e}"));
+                None
+            }
+        };
         if let Some(r) = &robots {
             if let Some(d) = r.crawl_delay(USER_AGENT_PRODUCT) {
                 let d = Duration::from_secs_f64(d.min(60.0));
@@ -391,7 +426,7 @@ impl Crawler<'_> {
             }
         }
         let tdm = if robots.is_some() {
-            match self.get(&format!("{origin}/.well-known/tdmrep.json")) {
+            match self.get_following(&format!("{origin}/.well-known/tdmrep.json")) {
                 Ok(f) if f.status == 200 => serde_json::from_slice(&f.body).unwrap_or_default(),
                 _ => Vec::new(),
             }
@@ -624,7 +659,7 @@ pub fn crawl_site_into(
             continue;
         }
         if !c.host_info(&u) {
-            log(format!("- {key}"))?;
+            // No se anota como visitada: al relanzar se vuelve a intentar.
             continue;
         }
         let pq = path_and_query(&u);
@@ -648,12 +683,22 @@ pub fn crawl_site_into(
                 continue;
             }
         };
+        *c.report.http_status.entry(f.status).or_default() += 1;
         match f.status {
             200 => {}
             301 | 302 | 303 | 307 | 308 => {
                 c.report.redirects += 1;
                 if let Some(loc) = header(&f.headers, "location").next() {
                     if let Ok(nu) = u.join(loc) {
+                        // Una semilla que redirige a otro host del mismo
+                        // dominio (es.x.org -> www.x.org/es) lo añade al sitio.
+                        if let Some(nh) = nu.host_str().map(str::to_ascii_lowercase) {
+                            if seeds.iter().any(|s| s.as_str() == key)
+                                && base_domain(&nh) == base_domain(&host)
+                            {
+                                allowed.insert(nh);
+                            }
+                        }
                         queue.push_front((canon(nu), 0));
                     }
                 }
@@ -989,6 +1034,23 @@ struct ExploreState {
     report_log: fs::File,
 }
 
+/// ¿Se vuelve a intentar un sitio terminado? Sí si no se pudo leer su
+/// robots.txt, o si lo dejó una versión anterior (`.fin` vacío) sin guardar
+/// ninguna página.
+fn retry_site(mark: &str, visited: &Path) -> bool {
+    let mark = mark.trim();
+    if mark == "sin-acceso" {
+        return true;
+    }
+    if !mark.is_empty() {
+        return false;
+    }
+    let stored = fs::read_to_string(visited)
+        .map(|v| v.lines().any(|l| l.starts_with("+ ")))
+        .unwrap_or(false);
+    !stored
+}
+
 fn site_line(s: &Site) -> String {
     let clean = |x: &str| x.replace(['\t', '\n', '\r'], " ");
     format!(
@@ -1073,10 +1135,18 @@ pub fn explore(
         if !seed_hosts.contains_key(&s.host) {
             *st.per_domain.entry(base_domain(&s.host)).or_default() += 1;
         }
-        if out.join(format!("{}.fin", host_stem(&s.host))).exists() {
-            st.summary.sites_done += 1;
-        } else {
-            st.queue.push_back(s);
+        let stem = host_stem(&s.host);
+        let fin = out.join(format!("{stem}.fin"));
+        match fs::read_to_string(&fin) {
+            Ok(m) if retry_site(&m, &out.join(format!("{stem}.visited"))) => {
+                // Sin acceso la otra vez: se vuelve a intentar desde cero.
+                let _ = fs::remove_file(&fin);
+                let _ = fs::write(out.join(format!("{stem}.visited")), "");
+                let _ = fs::write(out.join(format!("{stem}.queue")), "");
+                st.queue.push_back(s);
+            }
+            Ok(_) => st.summary.sites_done += 1,
+            Err(_) => st.queue.push_back(s),
         }
     }
     st.summary.sites_known = st.known.len();
@@ -1115,7 +1185,12 @@ pub fn explore(
                 g.active -= 1;
                 match result {
                     Ok(r) => {
-                        let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), "");
+                        let mark = if r.stored == 0 && !r.unreachable_hosts.is_empty() {
+                            "sin-acceso".to_string()
+                        } else {
+                            format!("ok {}", r.stored)
+                        };
+                        let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), mark);
                         g.summary.sites_done += 1;
                         g.summary.pages_stored += r.stored;
                         if let Ok(line) = serde_json::to_string(&r) {
