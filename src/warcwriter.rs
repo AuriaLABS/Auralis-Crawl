@@ -93,7 +93,7 @@ impl WarcWriter {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
         head.push_str(&format!("Content-Length: {}\r\n\r\n", block.len()));
-        let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(head.as_bytes())?;
         gz.write_all(block)?;
         gz.write_all(b"\r\n\r\n")?;
@@ -153,6 +153,19 @@ impl WarcWriter {
         headers: &[(String, String)],
         body: &[u8],
     ) -> io::Result<()> {
+        self.response_with(url, status, reason, headers, body, &[])
+    }
+
+    /// Como [`Self::response`], con cabeceras WARC de más.
+    pub fn response_with(
+        &mut self,
+        url: &str,
+        status: u16,
+        reason: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        extra: &[(&str, String)],
+    ) -> io::Result<()> {
         self.ensure_open()?;
         let mut block = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
         for (k, v) in headers {
@@ -165,20 +178,19 @@ impl WarcWriter {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        self.member(
-            &[
-                ("WARC-Type", "response".into()),
-                ("WARC-Date", now.clone()),
-                (
-                    "WARC-Record-ID",
-                    record_id(&format!("{url} {now} {}", self.records)),
-                ),
-                ("WARC-Target-URI", url.to_string()),
-                ("WARC-Payload-Digest", format!("sha256:{digest}")),
-                ("Content-Type", "application/http;msgtype=response".into()),
-            ],
-            &block,
-        )?;
+        let mut fields: Vec<(&str, String)> = vec![
+            ("WARC-Type", "response".into()),
+            ("WARC-Date", now.clone()),
+            (
+                "WARC-Record-ID",
+                record_id(&format!("{url} {now} {}", self.records)),
+            ),
+            ("WARC-Target-URI", url.to_string()),
+            ("WARC-Payload-Digest", format!("sha256:{digest}")),
+            ("Content-Type", "application/http;msgtype=response".into()),
+        ];
+        fields.extend(extra.iter().cloned());
+        self.member(&fields, &block)?;
         self.records += 1;
         Ok(())
     }
