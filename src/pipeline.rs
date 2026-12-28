@@ -2,12 +2,15 @@
 //!
 //! Orden de las comprobaciones: tipo de registro, estado HTTP, tipo MIME,
 //! reservas de derechos (cabecera `X-Robots-Tag`, `tdm-reservation` y
-//! `<meta name="robots">`), longitud y calidad mínimas y, por último,
-//! duplicados. Cada descarte se cuenta por motivo para el informe.
+//! `<meta name="robots">`), longitud y calidad mínimas, idioma, borrado de
+//! datos personales y, por último, duplicados. Cada descarte se cuenta por
+//! motivo para el informe.
 
 use crate::dedup;
 use crate::extract;
 use crate::http::Response;
+use crate::langid;
+use crate::pii;
 use crate::robots;
 use crate::warc::Record;
 use serde::Serialize;
@@ -24,6 +27,12 @@ pub struct Config {
     pub max_dup_line_ratio: f64,
     /// Deduplicación aproximada entre documentos.
     pub dedup: Option<dedup::Params>,
+    /// Lenguas que se guardan (vacío: todas). Requiere un modelo de idioma.
+    pub langs: Vec<String>,
+    /// Ventaja mínima, en nats por n-grama, de la lengua elegida sobre la segunda.
+    pub min_lang_margin: f64,
+    /// Sustituir correos, teléfonos, DNI/NIE e IBAN por marcas.
+    pub redact_pii: bool,
 }
 
 impl Default for Config {
@@ -33,6 +42,9 @@ impl Default for Config {
             min_letter_ratio: 0.6,
             max_dup_line_ratio: 0.3,
             dedup: Some(dedup::Params::default()),
+            langs: Vec::new(),
+            min_lang_margin: 0.02,
+            redact_pii: true,
         }
     }
 }
@@ -50,6 +62,8 @@ pub enum Skip {
     TdmReserved,
     TooShort,
     LowQuality,
+    /// Lengua no pedida, o detección demasiado dudosa.
+    Language,
     NearDuplicate,
 }
 
@@ -62,6 +76,11 @@ pub struct Doc {
     pub warc_record_id: Option<String>,
     pub warc_index: u64,
     pub lang_declared: Option<String>,
+    /// Lengua detectada por el modelo propio, si se usó.
+    pub lang: Option<String>,
+    pub lang_margin: Option<f64>,
+    /// Datos personales sustituidos por marcas.
+    pub pii_redacted: u32,
     pub title: Option<String>,
     /// `tdm-policy` declarada, para revisarla aunque no haya reserva.
     pub tdm_policy: Option<String>,
@@ -73,17 +92,28 @@ pub struct Doc {
 pub struct Pipeline {
     cfg: Config,
     index: Option<dedup::Index>,
+    model: Option<langid::Model>,
     pub kept: u64,
     pub skipped: BTreeMap<Skip, u64>,
+    pub pii: pii::Counts,
+    /// Documentos guardados por lengua detectada.
+    pub by_lang: BTreeMap<String, u64>,
 }
 
 impl Pipeline {
     pub fn new(cfg: Config) -> Self {
+        Self::with_model(cfg, None)
+    }
+
+    pub fn with_model(cfg: Config, model: Option<langid::Model>) -> Self {
         Self {
             index: cfg.dedup.map(dedup::Index::new),
             cfg,
+            model,
             kept: 0,
             skipped: BTreeMap::new(),
+            pii: pii::Counts::default(),
+            by_lang: BTreeMap::new(),
         }
     }
 
@@ -131,10 +161,35 @@ impl Pipeline {
         if !quality_ok(&page.text, &self.cfg) {
             return Err(Skip::LowQuality);
         }
+
+        let guess = self.model.as_ref().and_then(|m| m.guess(&page.text));
+        if self.model.is_some() {
+            let ok = guess.as_ref().is_some_and(|g| {
+                g.margin >= self.cfg.min_lang_margin
+                    && (self.cfg.langs.is_empty() || self.cfg.langs.contains(&g.lang))
+            });
+            if !ok {
+                return Err(Skip::Language);
+            }
+        }
+
+        let (text, pii_counts) = if self.cfg.redact_pii {
+            pii::redact(&page.text)
+        } else {
+            (page.text, pii::Counts::default())
+        };
+
         if let Some(idx) = self.index.as_mut() {
-            if idx.insert(&page.text).is_some() {
+            if idx.insert(&text).is_some() {
                 return Err(Skip::NearDuplicate);
             }
+        }
+        self.pii.email += pii_counts.email;
+        self.pii.phone += pii_counts.phone;
+        self.pii.id += pii_counts.id;
+        self.pii.iban += pii_counts.iban;
+        if let Some(g) = &guess {
+            *self.by_lang.entry(g.lang.clone()).or_default() += 1;
         }
 
         Ok(Doc {
@@ -144,11 +199,14 @@ impl Pipeline {
             warc_record_id: rec.record_id().map(str::to_string),
             warc_index: rec.index,
             lang_declared: page.lang,
+            lang: guess.as_ref().map(|g| g.lang.clone()),
+            lang_margin: guess.as_ref().map(|g| g.margin),
+            pii_redacted: pii_counts.total(),
             title: page.title,
             tdm_policy: page.tdm_policy,
-            sha256: hex(&Sha256::digest(page.text.as_bytes())),
-            chars,
-            text: page.text,
+            sha256: hex(&Sha256::digest(text.as_bytes())),
+            chars: text.chars().count(),
+            text,
         })
     }
 }
@@ -229,6 +287,38 @@ mod tests {
             p.process(&response("u", "", &html), "f").unwrap_err(),
             Skip::TdmReserved
         );
+    }
+
+    #[test]
+    fn language_filter_and_pii() {
+        let mut t = langid::Trainer::new(1 << 12);
+        t.add(
+            "es",
+            "El hidalgo leía libros de caballerías con tanta afición que olvidó la caza.",
+        );
+        t.add(
+            "en",
+            "The gentleman read books of chivalry with such delight that he forgot hunting.",
+        );
+        let cfg = Config {
+            langs: vec!["es".into()],
+            ..Config::default()
+        };
+        let mut p = Pipeline::with_model(cfg, Some(t.finish()));
+        let es = body(6).replace("</p>", " Escribe a hidalgo@mancha.es.</p>");
+        let doc = p.process(&response("es", "", &es), "f").unwrap();
+        assert_eq!(doc.lang.as_deref(), Some("es"));
+        assert_eq!(doc.pii_redacted, 1);
+        assert!(doc.text.contains("<EMAIL>") && !doc.text.contains("@"));
+        let en = "<p>".to_string()
+            + &"The gentleman read books of chivalry with such delight that he forgot hunting. "
+                .repeat(6)
+            + "</p>";
+        assert_eq!(
+            p.process(&response("en", "", &en), "f").unwrap_err(),
+            Skip::Language
+        );
+        assert_eq!(p.by_lang["es"], 1);
     }
 
     #[test]
