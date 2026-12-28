@@ -73,4 +73,4 @@ Desde el 28 de diciembre de 2026, AGPL-3.0-only, con licencia comercial aparte
 para quien no quiera cumplir la AGPL (contacto: [@kalekoi](https://github.com/kalekoi)).
 Lo publicado hasta el commit `772cbfc` incluido sigue bajo MIT. Las
 contribuciones externas solo se aceptan con cesión de derechos a AuriaLABS.
-Copyright (C) 2026 kalekói (AuriaLABS).
+Copyright (C) 2026 Víctor Hermida Prada (kalekói, AuriaLABS).
