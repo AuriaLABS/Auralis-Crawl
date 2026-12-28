@@ -13,6 +13,7 @@
 //! - [`pipeline`]: de un registro WARC a un documento con procedencia.
 //! - [`batch`]: muchos WARC en paralelo, reanudable y repartible entre máquinas.
 //! - [`remote`]: WARC por HTTP, en streaming y reanudable.
+//! - [`wiki`]: texto de Wikipedia (CirrusSearch) para entrenar el detector.
 //! - [`globaldedup`]: deduplicación global por bandas de lo que deja `batch`.
 //!
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
@@ -31,6 +32,7 @@ pub mod remote;
 pub mod robots;
 pub mod shards;
 pub mod warc;
+pub mod wiki;
 
 /// Token de producto con el que se identifica el rastreador en robots.txt.
 pub const USER_AGENT_PRODUCT: &str = "AuralisCrawl";

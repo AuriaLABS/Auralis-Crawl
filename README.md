@@ -23,8 +23,9 @@ cargo build --release
 # WARC → JSONL (un documento por línea, con URL, fecha, sha256 y texto)
 target/release/auralis-crawl warc --out docs.jsonl CC-MAIN-*.warc.gz
 
-# Detector de idioma propio, entrenado con texto plano de cada lengua
-target/release/auralis-crawl langid train --out c2.alid es=es.txt pt=pt.txt en=en.txt
+# Detector de idioma propio: texto de Wikipedia (en streaming) y entrenamiento
+target/release/auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,fr,it
+target/release/auralis-crawl langid train --out c2.alid es=wiki/es.txt pt=wiki/pt.txt en=wiki/en.txt
 
 # Solo español y portugués, en 64 shards para auralis dataset build
 target/release/auralis-crawl warc --langid c2.alid --lang es,pt \

@@ -8,6 +8,7 @@ license = "MIT"
 repository = "https://github.com/AuriaLABS/Auralis-Crawl"
 
 [dependencies]
+bzip2 = "0.6"
 flate2 = "1"
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 serde = { version = "1", features = ["derive"] }

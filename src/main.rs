@@ -8,7 +8,7 @@ use auralis_crawl::langid::{self, Model, Trainer};
 use auralis_crawl::pipeline::{Config, Pipeline};
 use auralis_crawl::robots::Robots;
 use auralis_crawl::shards::ShardWriter;
-use auralis_crawl::{remote, warc, USER_AGENT_PRODUCT};
+use auralis_crawl::{remote, warc, wiki, USER_AGENT_PRODUCT};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -43,6 +43,12 @@ uso:
 
   auralis-crawl langid train --out MODELO.alid [--buckets N] LENGUA=FICHERO...
       Entrena el detector de idioma con texto plano de cada lengua.
+  auralis-crawl langid fetch-wiki --out DIR [--date AAAAMMDD] [--langs es,en,...]
+                                [--train-chars N] [--test-chars N] [--min-chars N]
+      Lee en streaming el principio del índice de CirrusSearch de Wikipedia de
+      cada lengua y deja en DIR LENGUA.txt (entrenar), LENGUA-doc.txt y
+      LENGUA-short.txt (probar). Por defecto: es,en,pt,ca,fr,it, 20 M y 2 M
+      caracteres, volcado 20261220, artículos de 1000 caracteres o más.
   auralis-crawl langid eval MODELO.alid LENGUA=FICHERO...
       Exactitud por párrafo (bloques separados por línea vacía) y confusiones.
   auralis-crawl langid guess MODELO.alid [TEXTO]
@@ -303,6 +309,60 @@ fn cmd_langid(args: &[String]) -> Result<(), String> {
                 "total: {right}/{total} ({:.1} %)",
                 100.0 * right as f64 / total.max(1) as f64
             );
+            Ok(())
+        }
+        Some("fetch-wiki") => {
+            let mut out: Option<PathBuf> = None;
+            let mut date = "20261220".to_string();
+            let mut langs = vec!["es", "en", "pt", "ca", "fr", "it"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let mut train_chars: u64 = 20_000_000;
+            let mut test_chars: u64 = 2_000_000;
+            let mut min_chars: u64 = 1000;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--out" => out = Some(need(&mut it, a)?.into()),
+                    "--date" => date = need(&mut it, a)?.clone(),
+                    "--langs" => {
+                        langs = need(&mut it, a)?
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .collect()
+                    }
+                    "--train-chars" => train_chars = num(need(&mut it, a)?, a)?,
+                    "--test-chars" => test_chars = num(need(&mut it, a)?, a)?,
+                    "--min-chars" => min_chars = num(need(&mut it, a)?, a)?,
+                    s => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+                }
+            }
+            let out = out.ok_or("falta --out")?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let fetcher = Arc::new(remote::Fetcher::default());
+            for l in &langs {
+                eprintln!("{l}: {}", wiki::shard_url(l, &date));
+                let st = wiki::fetch(
+                    l,
+                    &date,
+                    &out,
+                    train_chars,
+                    test_chars,
+                    min_chars,
+                    fetcher.clone(),
+                )
+                .map_err(|e| format!("{l}: {e}"))?;
+                eprintln!(
+                    "{l}: {} artículos y {} caracteres para entrenar; {} para probar ({} frases cortas)",
+                    st.train_docs, st.train_chars, st.test_docs, st.short_units
+                );
+                if st.train_docs == 0 {
+                    return Err(format!(
+                        "{l}: no salió ningún artículo; ¿ha cambiado el formato?"
+                    ));
+                }
+            }
             Ok(())
         }
         Some("guess") => {
