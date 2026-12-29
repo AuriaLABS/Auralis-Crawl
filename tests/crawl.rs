@@ -25,6 +25,49 @@ for young children, where workshops will be held every week. The director explai
 building keeps its original facade and that the works have improved the natural light on every \
 floor, something readers had been asking for years.";
 
+/// Texto del PDF de prueba: en ASCII, porque la fuente estándar del PDF
+/// mínimo no lleva tildes.
+const PDF_ES: &[&str] = &[
+    "El archivo historico de la ciudad guarda las actas del concejo desde el siglo",
+    "dieciseis y los vecinos pueden consultarlas en la sala de lectura todos los dias",
+    "laborables. La coleccion incluye tambien cartas, planos de calles y registros de",
+    "obras publicas que ayudan a entender como crecio el barrio antiguo durante los",
+    "ultimos cuatro siglos. Los investigadores que quieran estudiar estos fondos deben",
+    "pedir cita con una semana de antelacion y presentar un breve resumen de su trabajo.",
+];
+
+/// Un PDF mínimo escrito a mano: una página con una línea de texto.
+fn tiny_pdf(lines: &[&str]) -> String {
+    let body: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+    let content = format!("BT /F1 10 Tf 14 TL 20 720 Td {body}ET");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2000 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objs.len() + 1
+    ));
+    for off in offsets {
+        out.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objs.len() + 1
+    ));
+    out
+}
+
 fn page(title: &str, text: &str, links: &[&str]) -> String {
     let a: String = links
         .iter()
@@ -114,6 +157,7 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 ),
                 "/a" => ("200 OK", html, String::new(), page("A", ES, &["/b", "/"])),
                 "/b" => ("200 OK", html, String::new(), page("B", ES, &[])),
+                "/doc.pdf" => ("200 OK", "application/pdf", String::new(), tiny_pdf(PDF_ES)),
                 "/solo-sitemap" => ("200 OK", html, String::new(), page("S", ES, &[])),
                 "/viejo" => (
                     "301 Moved Permanently",
@@ -194,6 +238,7 @@ fn crawls_a_site_with_all_rules() {
         contact: "pruebas@example.org".into(),
         min_delay: Duration::from_millis(1),
         max_page_bytes: 1 << 20,
+        max_pdf_bytes: 1 << 20,
         timeout: Duration::from_secs(5),
         lang_filter: Some(lang_filter()),
     };
@@ -205,9 +250,25 @@ fn crawls_a_site_with_all_rules() {
     let s = crawl::explore(std::slice::from_ref(&site), &cfg, &out, &opts, &|_| {}).unwrap();
     assert_eq!(s.sites_done, 1);
     assert_eq!(stored_paths(&out), ["/", "/a", "/b", "/solo-sitemap"]);
+    // Del PDF, solo su texto, en un registro `conversion`.
+    let mut conv = Vec::new();
+    for f in crawl::warc_files(&out).unwrap() {
+        for r in auralis_crawl::warc::open(&f).unwrap() {
+            let r = r.unwrap();
+            if r.warc_type() == Some("conversion") {
+                conv.push((
+                    r.target_uri().unwrap().to_string(),
+                    String::from_utf8(r.body.clone()).unwrap(),
+                ));
+            }
+        }
+    }
+    assert_eq!(conv.len(), 1, "{conv:?}");
+    assert!(conv[0].0.ends_with("/doc.pdf"));
+    assert!(conv[0].1.contains("actas del concejo"), "{:?}", conv[0].1);
 
     let asked = log.lock().unwrap().clone();
-    for never in ["/privado/x", "/en-hijo", "/doc.pdf", "/z", "/w"] {
+    for never in ["/privado/x", "/en-hijo", "/z", "/w"] {
         assert!(
             !asked.iter().any(|p| p == never),
             "pidió {never}: {asked:?}"
@@ -223,7 +284,7 @@ fn crawls_a_site_with_all_rules() {
     assert!(informe.contains("\"unreachable_hosts\":[]"), "{informe}");
     let fin =
         std::fs::read_to_string(out.join(format!("{}.fin", crawl::host_stem(&site.host)))).unwrap();
-    assert_eq!(fin, "ok 4");
+    assert_eq!(fin, "ok 5 pdf");
 
     // Relanzar no vuelve a pedir nada: el sitio está terminado.
     let before = log.lock().unwrap().len();
@@ -252,6 +313,10 @@ fn crawls_a_site_with_all_rules() {
         }
     }
     assert!(jsonl.contains("biblioteca municipal"));
+    assert!(
+        jsonl.contains("actas del concejo"),
+        "el texto del PDF pasa por batch"
+    );
     std::fs::remove_dir_all(&out).unwrap();
 }
 
@@ -280,6 +345,7 @@ fn resumes_without_queue_file() {
         contact: "pruebas@example.org".into(),
         min_delay: Duration::from_millis(1),
         max_page_bytes: 1 << 20,
+        max_pdf_bytes: 1 << 20,
         timeout: Duration::from_secs(5),
         lang_filter: None,
     };

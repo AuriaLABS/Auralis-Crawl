@@ -151,6 +151,21 @@ impl Pipeline {
     }
 
     fn inner(&mut self, rec: &Record, warc_file: &str) -> Result<Doc, Skip> {
+        // Texto ya extraído por el rastreador (de un PDF): no hay HTML ni
+        // cabeceras HTTP, se pasa directo a lengua, calidad y demás.
+        if rec.warc_type() == Some("conversion")
+            && rec
+                .header("Content-Type")
+                .is_some_and(|c| c.to_ascii_lowercase().starts_with("text/plain"))
+        {
+            let text = String::from_utf8_lossy(&rec.body).into_owned();
+            let n = text.lines().count();
+            let page = extract::Page {
+                text,
+                ..extract::Page::default()
+            };
+            return self.finish(rec, warc_file, page, n, n);
+        }
         if rec.warc_type() != Some("response") {
             return Err(Skip::NotResponse);
         }
@@ -186,7 +201,19 @@ impl Pipeline {
             }
             None => (blocks.len(), blocks.len()),
         };
+        self.finish(rec, warc_file, page, n_blocks, kept_blocks)
+    }
 
+    /// Lo común a páginas y textos ya extraídos: longitud, lengua, avisos,
+    /// calidad, datos personales y duplicados.
+    fn finish(
+        &mut self,
+        rec: &Record,
+        warc_file: &str,
+        mut page: extract::Page,
+        n_blocks: usize,
+        kept_blocks: usize,
+    ) -> Result<Doc, Skip> {
         if page.text.chars().count() < self.cfg.min_chars {
             return Err(Skip::TooShort);
         }

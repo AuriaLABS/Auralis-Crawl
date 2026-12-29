@@ -195,6 +195,38 @@ impl WarcWriter {
         Ok(())
     }
 
+    /// Registro `conversion` con el texto sacado de un documento (un PDF):
+    /// `Content-Type: text/plain; charset=utf-8` y lo que diga `extra`
+    /// (longitud y sha256 del original).
+    pub fn conversion(
+        &mut self,
+        url: &str,
+        text: &str,
+        extra: &[(&str, String)],
+    ) -> io::Result<()> {
+        self.ensure_open()?;
+        let now = iso8601(SystemTime::now());
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut fields: Vec<(&str, String)> = vec![
+            ("WARC-Type", "conversion".into()),
+            ("WARC-Date", now.clone()),
+            (
+                "WARC-Record-ID",
+                record_id(&format!("{url} {now} {}", self.records)),
+            ),
+            ("WARC-Target-URI", url.to_string()),
+            ("WARC-Block-Digest", format!("sha256:{digest}")),
+            ("Content-Type", "text/plain; charset=utf-8".into()),
+        ];
+        fields.extend(extra.iter().cloned());
+        self.member(&fields, text.as_bytes())?;
+        self.records += 1;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> io::Result<Vec<PathBuf>> {
         if let Some(mut o) = self.out.take() {
             o.flush()?;
