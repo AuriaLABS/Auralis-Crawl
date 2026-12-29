@@ -76,7 +76,7 @@ impl ShardWriter {
     }
 }
 
-fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
+pub fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

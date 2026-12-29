@@ -43,6 +43,7 @@ WARC(.gz) ─► registro response ─► HTTP 200 + HTML ─► exclusiones IA/
 | Muchos WARC en paralelo, reanudable y repartible entre máquinas | hecho | `batch` |
 | WARC por HTTP en streaming, reanudable tras cortes (Common Crawl) | hecho; sin probar contra data.commoncrawl.org | `remote` |
 | Deduplicación global por bandas entre ficheros, directorios y máquinas | hecho; una máquina hasta ~4 000 M de documentos | `globaldedup` |
+| Deduplicación contra un corpus ya construido (shards de texto de Auralis), que tiene prioridad y no se reescribe | hecho | `textsig`, `dedup --against` |
 
 ### Identificación de idioma
 
@@ -303,6 +304,17 @@ mismos documentos y firmas que con el fichero local. Con `python -m
 http.server` y una `warc.paths.gz` de rutas relativas, los 8 WARC de prueba dan
 las mismas firmas que en local. No se ha probado contra
 data.commoncrawl.org: este entorno no llega a ese servidor.
+
+**Contra un corpus ya construido.** Para añadir una fuente a un corpus de
+Auralis sin tocarlo (por ejemplo el rastreo propio a `c2-multi`),
+`textsig` calcula las firmas de sus shards de texto (un `.sig` y un `.done`
+por shard, sin `.jsonl`) y `dedup --against DIR` las pone delante de todo:
+sus documentos tienen prioridad, no se escriben, y los de los directorios de
+batch que se les parezcan se quitan. La tokenización de MinHash (palabras en
+minúsculas sin puntuación) no depende de los saltos de línea ni del
+extractor, así que una misma página extraída por FineWeb y por Auralis-Crawl
+sale como duplicada si comparte la mayor parte del texto. En el PC de
+desarrollo, unos 3,4 s por shard de 60 MB con un hilo.
 
 Para pasar de unos 400 M de documentos hay que repartir también `dedup`:
 cada máquina se queda con las claves cuyo hash le toca y después se unen los

@@ -2,12 +2,14 @@
 
 use auralis_crawl::batch;
 use auralis_crawl::content;
+use auralis_crawl::dedup;
 use auralis_crawl::extract;
 use auralis_crawl::globaldedup;
 use auralis_crawl::langid::{self, Model, Trainer};
 use auralis_crawl::pipeline::{Config, Pipeline};
 use auralis_crawl::robots::Robots;
 use auralis_crawl::shards::ShardWriter;
+use auralis_crawl::textsig;
 use auralis_crawl::{remote, warc, wiki, USER_AGENT_PRODUCT};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -58,9 +60,15 @@ uso:
       multimodal. No descarga imágenes: deja la URL de la imagen, el texto, la
       página y su licencia (rel=license). Respeta noai, noimageai y TDM, quita
       iconos, textos vacíos y repetidos, y borra datos personales.
-  auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] WORKDIR...
+  auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] [--against REF]... WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
-      orden de prioridad. Escribe los documentos que se quedan.
+      orden de prioridad. Escribe los documentos que se quedan. Con --against
+      (de textsig) quita además lo que se parezca a un corpus ya construido,
+      que tiene prioridad y no se escribe.
+  auralis-crawl textsig --out-dir REF [--jobs N] SHARD.txt...
+      Firmas MinHash de shards de texto de Auralis (un documento por bloque,
+      separados por una línea vacía), para dedup --against. Al relanzar salta
+      los ficheros que no han cambiado.
 
   auralis-crawl langid train --out MODELO.alid [--buckets N] LENGUA=FICHERO...
       Entrena el detector de idioma con texto plano de cada lengua.
@@ -91,6 +99,7 @@ fn main() -> ExitCode {
         Some("html") => cmd_html(&args[1..]),
         Some("batch") => cmd_batch(&args[1..]),
         Some("dedup") => cmd_dedup(&args[1..]),
+        Some("textsig") => cmd_textsig(&args[1..]),
         Some("crawl") => cmd_crawl(&args[1..]),
         Some("pairs") => cmd_pairs(&args[1..]),
         Some("estado") => cmd_estado(&args[1..]),
@@ -667,12 +676,14 @@ fn cmd_dedup(args: &[String]) -> Result<(), String> {
     let mut shards: Option<usize> = None;
     let mut out: Option<PathBuf> = None;
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut against: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out-dir" => out_dir = Some(need(&mut it, a)?.into()),
             "--shards" => shards = Some(num(need(&mut it, a)?, a)?),
             "--out" => out = Some(need(&mut it, a)?.into()),
+            "--against" => against.push(need(&mut it, a)?.into()),
             s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
             s => dirs.push(PathBuf::from(s)),
         }
@@ -690,7 +701,11 @@ fn cmd_dedup(args: &[String]) -> Result<(), String> {
         (Some(d), Some(n)) => Some((d.as_path(), n)),
         _ => None,
     };
-    let r = globaldedup::run(&dirs, shard_arg, out.as_deref()).map_err(|e| e.to_string())?;
+    let r = globaldedup::run_against(&against, &dirs, shard_arg, out.as_deref())
+        .map_err(|e| e.to_string())?;
+    if !against.is_empty() {
+        eprintln!("referencia: {} documentos", r.reference_docs);
+    }
     eprintln!(
         "ficheros: {}, documentos: {}, se quedan: {}, duplicados quitados: {} ({:.1} %)",
         r.files,
@@ -698,6 +713,32 @@ fn cmd_dedup(args: &[String]) -> Result<(), String> {
         r.kept,
         r.removed,
         100.0 * r.removed as f64 / r.docs.max(1) as f64
+    );
+    Ok(())
+}
+
+fn cmd_textsig(args: &[String]) -> Result<(), String> {
+    let mut out: Option<PathBuf> = None;
+    let mut jobs = 4usize;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out-dir" => out = Some(need(&mut it, a)?.into()),
+            "--jobs" => jobs = num(need(&mut it, a)?, a)?,
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => files.push(PathBuf::from(s)),
+        }
+    }
+    let out = out.ok_or(format!("falta --out-dir\n{USAGE}"))?;
+    if files.is_empty() {
+        return Err(format!("falta al menos un shard\n{USAGE}"));
+    }
+    let r =
+        textsig::run(&files, &out, jobs, &dedup::Params::default()).map_err(|e| e.to_string())?;
+    eprintln!(
+        "ficheros: {} ({} sin cambios), documentos nuevos: {}",
+        r.files, r.skipped, r.docs
     );
     Ok(())
 }

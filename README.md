@@ -46,6 +46,11 @@ target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
 target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 
+# Añadir el rastreo a un corpus ya construido (c2-multi) sin tocarlo:
+# firmas de sus shards de texto, y dedup contra ellas (el corpus manda)
+target/release/auralis-crawl textsig --out-dir c2m-ref --jobs 4 ../Auralis/data/c2m/*.txt
+target/release/auralis-crawl dedup --against c2m-ref --out-dir c2m-crawl --shards 128 rastreo-batch
+
 # Pares imagen-texto (alt y figcaption) de los WARC, para la etapa multimodal
 target/release/auralis-crawl pairs --out pares.jsonl.gz --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it

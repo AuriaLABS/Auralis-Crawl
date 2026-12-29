@@ -12,6 +12,11 @@
 //!    el primero en el orden fijo.
 //! 4. Se vuelven a leer los `.jsonl` y se escriben los que se quedan.
 //!
+//! Los directorios de referencia (`reference`, de [`crate::textsig`]) van
+//! antes que todos y solo aportan sus firmas: sus documentos no se escriben,
+//! pero los de los demás que se les parezcan se quitan. Así se añade una
+//! fuente nueva a un corpus ya construido sin tocarlo.
+//!
 //! Como en FineWeb, dos documentos que comparten una banda se consideran
 //! duplicados sin comparar las firmas completas: con 16 bandas de 8 filas, un
 //! par con Jaccard 0,8 lo es con probabilidad ≈ 0,9996 y uno con 0,5,
@@ -84,6 +89,9 @@ pub fn parts(dirs: &[PathBuf]) -> io::Result<Vec<Part>> {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Report {
     pub files: usize,
+    /// Documentos de los directorios de referencia.
+    pub reference_docs: u64,
+    /// Documentos de los demás directorios.
     pub docs: u64,
     pub kept: u64,
     pub removed: u64,
@@ -137,8 +145,22 @@ pub fn run(
     shards: Option<(&Path, usize)>,
     jsonl: Option<&Path>,
 ) -> io::Result<Report> {
+    run_against(&[], dirs, shards, jsonl)
+}
+
+/// Como [`run`], con los directorios `reference` delante: tienen prioridad y
+/// no se escriben.
+pub fn run_against(
+    reference: &[PathBuf],
+    dirs: &[PathBuf],
+    shards: Option<(&Path, usize)>,
+    jsonl: Option<&Path>,
+) -> io::Result<Report> {
+    let refs = parts(reference)?;
+    let reference_docs: u64 = refs.iter().map(|p| p.docs).sum();
     let parts = parts(dirs)?;
-    let keep = decide(&parts)?;
+    let all: Vec<Part> = refs.iter().chain(parts.iter()).cloned().collect();
+    let keep = decide(&all)?;
     let mut sw = match shards {
         Some((d, n)) => Some(ShardWriter::create(d, n)?),
         None => None,
@@ -156,10 +178,11 @@ pub fn run(
     };
     let mut report = Report {
         files: parts.len(),
-        docs: keep.len() as u64,
+        reference_docs,
+        docs: keep.len() as u64 - reference_docs,
         ..Default::default()
     };
-    let mut id = 0usize;
+    let mut id = reference_docs as usize;
     for p in &parts {
         let mut n = 0u64;
         for line in BufReader::new(File::open(&p.jsonl)?).lines() {
