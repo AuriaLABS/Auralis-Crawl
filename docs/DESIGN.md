@@ -344,6 +344,13 @@ Reglas, que el código hace cumplir y no se pueden desactivar por opción:
 - **Procedencia**: cada respuesta HTML se guarda en WARC 1.1 propio
   (`HOST-NNNNN.warc.gz`, con `warcinfo`, fecha, URL, cabeceras y sha256 del
   cuerpo); `batch` y `dedup` lo procesan igual que Common Crawl.
+- **PDF**: de un PDF (hasta 20 MB) no se guarda el fichero sino su texto
+  limpio (`pdf.rs`: sin cabeceras ni pies repetidos ni números de página,
+  palabras partidas unidas, ligaduras deshechas), en un registro WARC
+  `conversion` con la URL y la longitud y el sha256 del original. `batch` lo
+  trata como cualquier documento (lengua, calidad, datos personales,
+  duplicados). Un PDF escaneado no tiene texto y no se guarda. Los sitios de
+  la lista que terminaron antes de esto se reanudan para pedir sus PDF.
 - **Compacto**: antes de guardar se quitan del HTML `script`, `style`, `svg`
   y demás elementos sin texto, comentarios, atributos de presentación o de
   JavaScript y espacios repetidos (`compact.rs`). Con 1895 páginas reales el

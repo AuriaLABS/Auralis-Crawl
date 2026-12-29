@@ -30,6 +30,7 @@ pub mod globaldedup;
 pub mod http;
 pub mod langid;
 pub mod pairs;
+pub mod pdf;
 pub mod pii;
 pub mod pipeline;
 pub mod quality;

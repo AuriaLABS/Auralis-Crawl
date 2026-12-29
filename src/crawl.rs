@@ -105,6 +105,8 @@ pub struct Config {
     /// de 1 s; los tests usan menos con un servidor local.
     pub min_delay: Duration,
     pub max_page_bytes: u64,
+    /// Tamaño máximo de un PDF (se guarda solo su texto).
+    pub max_pdf_bytes: u64,
     pub timeout: Duration,
     /// Si está, solo se guardan (y se siguen sus enlaces) las páginas cuyo
     /// contenido principal es de una de estas lenguas.
@@ -139,10 +141,14 @@ enum LangVerdict {
 fn judge(filter: &LangFilter, html: &str) -> LangVerdict {
     let (_, blocks) = crate::extract::html_blocks(html);
     let text = crate::content::select(&blocks, &crate::content::Params::default()).text;
+    judge_text(filter, &text)
+}
+
+fn judge_text(filter: &LangFilter, text: &str) -> LangVerdict {
     if text.chars().count() < filter.min_chars {
         return LangVerdict::TooShort;
     }
-    match filter.model.guess(&text) {
+    match filter.model.guess(text) {
         Some(g)
             if g.margin >= filter.min_margin
                 && g.fit >= filter.min_fit
@@ -186,8 +192,8 @@ pub fn tdm_reserved(rules: &[TdmRule], path: &str) -> bool {
 const SKIP_EXT: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "svg", "ico", "bmp", "tif", "tiff", "mp3", "mp4", "avi",
     "mov", "webm", "ogg", "wav", "flac", "zip", "gz", "tgz", "rar", "7z", "tar", "exe", "dmg",
-    "iso", "msi", "apk", "css", "js", "json", "woff", "woff2", "ttf", "eot", "pdf", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx",
+    "iso", "msi", "apk", "css", "js", "json", "woff", "woff2", "ttf", "eot", "doc", "docx", "xls",
+    "xlsx", "ppt", "pptx",
 ];
 
 fn skip_by_extension(u: &Url) -> bool {
@@ -296,6 +302,10 @@ pub struct SiteReport {
     /// Páginas con muy poco texto para decidir la lengua: no se guardan,
     /// pero se siguen sus enlaces.
     pub too_short: u64,
+    /// PDF guardados (como texto) y PDF sin texto (escaneados, cifrados,
+    /// rotos o demasiado grandes).
+    pub pdfs: u64,
+    pub pdf_no_text: u64,
     /// Páginas guardadas por lengua (con filtro de lengua).
     pub by_lang: std::collections::BTreeMap<String, u64>,
     /// Hosts de fuera del sitio enlazados desde páginas guardadas, con
@@ -368,11 +378,22 @@ impl Crawler<'_> {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let is_pdf = resp.content_type().eq_ignore_ascii_case("application/pdf");
+        let limit = if is_pdf {
+            self.cfg.max_pdf_bytes
+        } else {
+            self.cfg.max_page_bytes
+        };
         let mut body = Vec::new();
         resp.into_reader()
-            .take(self.cfg.max_page_bytes)
+            .take(limit + 1)
             .read_to_end(&mut body)
             .map_err(|e| e.to_string())?;
+        // Un PDF cortado no se puede leer: se deja vacío y se descarta.
+        if is_pdf && body.len() as u64 > limit {
+            body.clear();
+        }
+        body.truncate(limit as usize);
         Ok(Fetched {
             status,
             reason,
@@ -530,6 +551,7 @@ pub fn crawl_site_into(
     let queue_path = state.map(|d| d.join(format!("{stem}.queue")));
     let mut seen: HashSet<String> = HashSet::new();
     let mut stored_before = 0usize;
+    let mut pdf_retry = 0usize;
     if let Some(vp) = visited_path.as_ref().filter(|p| p.exists()) {
         for line in BufReader::new(fs::File::open(vp)?).lines() {
             let line = line?;
@@ -537,7 +559,17 @@ pub fn crawl_site_into(
                 stored_before += 1;
                 seen.insert(u.to_string());
             } else if let Some(u) = line.strip_prefix("- ") {
-                seen.insert(u.to_string());
+                // Las versiones anteriores descartaban los PDF por la
+                // extensión: esos se vuelven a intentar.
+                if u.to_ascii_lowercase()
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|p| p.ends_with(".pdf"))
+                {
+                    pdf_retry += 1;
+                } else {
+                    seen.insert(u.to_string());
+                }
             }
         }
     }
@@ -552,7 +584,9 @@ pub fn crawl_site_into(
     // Reanudar sin cola (el proceso se cortó antes de guardarla): se
     // reconstruye con los enlaces de las páginas ya guardadas en los WARC de
     // este sitio, sin volver a pedirlas.
-    if queue.is_empty() && stored_before > 0 {
+    // También si hay PDF que una versión anterior no pidió: sus enlaces están
+    // en las páginas guardadas.
+    if (queue.is_empty() || pdf_retry > 0) && stored_before > 0 {
         if let Some(dir) = state {
             for u in links_from_own_warcs(dir, &stem, &allowed, &seen) {
                 queue.push_back((u, 0));
@@ -754,6 +788,65 @@ pub fn crawl_site_into(
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        if mime.starts_with("application/pdf") {
+            // Del PDF se guarda solo el texto, en un registro `conversion`.
+            if header(&f.headers, "tdm-reservation").any(|v| v.trim() == "1") {
+                c.report.tdm_reserved += 1;
+                log(format!("- {key}"))?;
+                continue;
+            }
+            if header(&f.headers, "x-robots-tag").any(robots::forbids_ai) {
+                c.report.ai_opt_out += 1;
+                log(format!("- {key}"))?;
+                continue;
+            }
+            let text = crate::pdf::text(&f.body).unwrap_or_default();
+            let lang = match &cfg.lang_filter {
+                None => Some(None),
+                Some(filter) => match judge_text(filter, &text) {
+                    LangVerdict::Keep(l) => Some(Some(l)),
+                    LangVerdict::TooShort => {
+                        c.report.too_short += 1;
+                        None
+                    }
+                    LangVerdict::Other => {
+                        c.report.other_lang += 1;
+                        None
+                    }
+                },
+            };
+            match lang {
+                Some(l) if !text.is_empty() => {
+                    if let Some(l) = l {
+                        *c.report.by_lang.entry(l).or_default() += 1;
+                    }
+                    let original: String = sha2::Sha256::digest(&f.body)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    w.conversion(
+                        &key,
+                        &text,
+                        &[
+                            ("WARC-Auralis-Source", "application/pdf".into()),
+                            ("WARC-Auralis-Original-Length", f.body.len().to_string()),
+                            ("WARC-Auralis-Original-Digest", format!("sha256:{original}")),
+                        ],
+                    )?;
+                    stored += 1;
+                    c.report.stored += 1;
+                    c.report.pdfs += 1;
+                    log(format!("+ {key}"))?;
+                }
+                _ => {
+                    if text.is_empty() {
+                        c.report.pdf_no_text += 1;
+                    }
+                    log(format!("- {key}"))?;
+                }
+            }
+            continue;
+        }
         if !(mime.starts_with("text/html") || mime.starts_with("application/xhtml")) {
             c.report.not_html += 1;
             log(format!("- {key}"))?;
@@ -1314,6 +1407,7 @@ pub fn explore(
         }
         let stem = host_stem(&s.host);
         let fin = out.join(format!("{stem}.fin"));
+        let mark = fs::read_to_string(&fin).unwrap_or_default();
         match fs::read_to_string(&fin).map(|m| retry_site(&m, &out.join(format!("{stem}.visited"))))
         {
             Ok(Retry::FromScratch) => {
@@ -1332,6 +1426,20 @@ pub fn explore(
             Ok(Retry::No)
                 if seed_hosts.contains_key(&s.host)
                     && has_new_seeds(&s, &out.join(format!("{stem}.visited"))) =>
+            {
+                let _ = fs::remove_file(&fin);
+                st.queue.push_back(s);
+            }
+            // Un sitio de la lista terminado antes de leer PDF, sin llegar a su
+            // tope: se reanuda para pedir los PDF que enlazaban sus páginas.
+            Ok(Retry::No)
+                if seed_hosts.contains_key(&s.host)
+                    && !mark.contains("pdf")
+                    && mark
+                        .trim()
+                        .strip_prefix("ok ")
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                        .is_some_and(|n| n < s.max_pages) =>
             {
                 let _ = fs::remove_file(&fin);
                 st.queue.push_back(s);
@@ -1408,9 +1516,10 @@ pub fn explore(
                             // Con «ok 0» lo dejaba una versión anterior, que
                             // contaba los sitemaps al decidir abandonar: esos
                             // se reintentan una vez; «vacío» ya no.
-                            "vacío".to_string()
+                            "vacío pdf".to_string()
                         } else {
-                            format!("ok {}", r.stored_total)
+                            // «pdf»: terminado con una versión que lee PDF.
+                            format!("ok {} pdf", r.stored_total)
                         };
                         let _ = fs::write(out.join(format!("{}.fin", host_stem(&site.host))), mark);
                         g.summary.sites_done += 1;

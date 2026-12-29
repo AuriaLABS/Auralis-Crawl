@@ -562,6 +562,7 @@ fn cmd_crawl(args: &[String]) -> Result<(), String> {
         contact,
         min_delay: std::time::Duration::from_secs_f64(delay),
         max_page_bytes: 5 << 20,
+        max_pdf_bytes: 20 << 20,
         timeout: std::time::Duration::from_secs(30),
         lang_filter,
     };
