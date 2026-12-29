@@ -56,7 +56,7 @@ solo los caracteres que pide.
 
 ```sh
 # Las 6 lenguas de C2, 20 M de caracteres cada una, y 17 más con 5 M
-auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,fr,it
+auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,gl,fr,it
 auralis-crawl langid fetch-wiki --out wikix --train-chars 5000000 --test-chars 500000 \
     --langs gl,eu,de,nl,pl,ro,sv,da,fi,cs,tr,hu,ru,el,ar,zh,ja
 auralis-crawl langid train --out idioma.alid es=wiki/es.txt ... ja=wikix/ja.txt
@@ -311,7 +311,7 @@ grupos. Es el siguiente paso cuando haga falta.
 ## Pieza 2: rastreador (`crawl`)
 
 Empieza por una lista de sitios con un motivo por sitio. La de C2 va dentro
-del programa (`sitios/c2.toml`, unos 45 sitios de las seis lenguas:
+del programa (`sitios/c2.toml`, unos 60 sitios de las siete lenguas (con gallego):
 bibliotecas digitales, universidades, revistas en acceso abierto, prensa con
 licencia libre, organismos públicos); `--sites` usa otra. Desde lo que guarda
 va **descubriendo** sitios nuevos (`--explore N`, por defecto 2000): un host

@@ -24,7 +24,7 @@ cargo build --release
 target/release/auralis-crawl warc --out docs.jsonl CC-MAIN-*.warc.gz
 
 # Detector de idioma propio: texto de Wikipedia (en streaming) y entrenamiento
-target/release/auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,fr,it
+target/release/auralis-crawl langid fetch-wiki --out wiki --langs es,en,pt,ca,gl,fr,it
 target/release/auralis-crawl langid train --out c2.alid es=wiki/es.txt pt=wiki/pt.txt en=wiki/en.txt
 
 # Solo español y portugués, en 64 shards para auralis dataset build
@@ -42,13 +42,13 @@ target/release/auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 
 # Rastreo propio: la lista de C2 que va dentro del programa, descubriendo
 # hasta 2000 sitios, solo páginas en las lenguas de C2 (se reanuda al relanzar)
 target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
-    --langid idioma.alid --lang es,en,pt,ca,fr,it
+    --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
-    --langid idioma.alid --lang es,en,pt,ca,fr,it
+    --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 
 # Pares imagen-texto (alt y figcaption) de los WARC, para la etapa multimodal
 target/release/auralis-crawl pairs --out pares.jsonl.gz --list lista-warc.txt \
-    --langid idioma.alid --lang es,en,pt,ca,fr,it
+    --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 
 # Contenido principal de una página, y por qué se descarta cada bloque
 target/release/auralis-crawl html pagina.html --all

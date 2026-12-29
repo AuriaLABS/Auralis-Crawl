@@ -282,3 +282,87 @@ host = "www.gov.uk"
 seeds = ["https://www.gov.uk/"]
 max_pages = 3000
 reason = "Gobierno del Reino Unido (Open Government Licence) [en]"
+
+[[site]]
+host = "www.realacademiagalega.org"
+seeds = ["https://www.realacademiagalega.org/"]
+max_pages = 3000
+reason = "Real Academia Galega: lingua e literatura galegas [gl]"
+
+[[site]]
+host = "consellodacultura.gal"
+seeds = ["https://consellodacultura.gal/"]
+max_pages = 3000
+reason = "Consello da Cultura Galega: textos e publicacións [gl]"
+
+[[site]]
+host = "www.crtvg.gal"
+seeds = ["https://www.crtvg.gal/"]
+max_pages = 3000
+reason = "CRTVG: noticias da radiotelevisión pública galega [gl]"
+
+[[site]]
+host = "www.nosdiario.gal"
+seeds = ["https://www.nosdiario.gal/"]
+max_pages = 3000
+reason = "Nós Diario: prensa xeral en galego [gl]"
+
+[[site]]
+host = "www.praza.gal"
+seeds = ["https://www.praza.gal/"]
+max_pages = 3000
+reason = "Praza: prensa xeral en galego [gl]"
+
+[[site]]
+host = "www.xunta.gal"
+seeds = ["https://www.xunta.gal/"]
+max_pages = 3000
+reason = "Xunta de Galicia: información pública [gl]"
+
+[[site]]
+host = "www.usc.gal"
+seeds = ["https://www.usc.gal/"]
+max_pages = 3000
+reason = "Universidade de Santiago de Compostela [gl]"
+
+[[site]]
+host = "www.uvigo.gal"
+seeds = ["https://www.uvigo.gal/"]
+max_pages = 3000
+reason = "Universidade de Vigo [gl]"
+
+[[site]]
+host = "www.udc.gal"
+seeds = ["https://www.udc.gal/"]
+max_pages = 3000
+reason = "Universidade da Coruña [gl]"
+
+[[site]]
+host = "bvg.udc.es"
+seeds = ["https://bvg.udc.es/"]
+max_pages = 3000
+reason = "Biblioteca Virtual Galega: obras en galego [gl]"
+
+[[site]]
+host = "www.culturagalega.gal"
+seeds = ["https://www.culturagalega.gal/"]
+max_pages = 3000
+reason = "Cultura Galega: portal do Consello da Cultura Galega [gl]"
+
+[[site]]
+host = "www.galiciaconfidencial.com"
+seeds = ["https://www.galiciaconfidencial.com/"]
+max_pages = 3000
+reason = "Galicia Confidencial: prensa xeral [gl]"
+
+[[site]]
+host = "portaldaspalabras.gal"
+seeds = ["https://portaldaspalabras.gal/"]
+max_pages = 3000
+reason = "Portal das Palabras (RAG): divulgación da lingua [gl]"
+
+[[site]]
+host = "www.sermosgaliza.gal"
+seeds = ["https://www.sermosgaliza.gal/"]
+max_pages = 3000
+reason = "Sermos Galiza: prensa en galego [gl]"

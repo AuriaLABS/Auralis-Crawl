@@ -68,7 +68,7 @@ uso:
                                 [--train-chars N] [--test-chars N] [--min-chars N]
       Lee en streaming el principio del índice de CirrusSearch de Wikipedia de
       cada lengua y deja en DIR LENGUA.txt (entrenar), LENGUA-doc.txt y
-      LENGUA-short.txt (probar). Por defecto: es,en,pt,ca,fr,it, 20 M y 2 M
+      LENGUA-short.txt (probar). Por defecto: es,en,pt,ca,gl,fr,it, 20 M y 2 M
       caracteres, volcado 20261220, artículos de 1000 caracteres o más.
   auralis-crawl langid eval MODELO.alid LENGUA=FICHERO...
       Exactitud por párrafo (bloques separados por línea vacía) y confusiones.
@@ -338,7 +338,7 @@ fn cmd_langid(args: &[String]) -> Result<(), String> {
         Some("fetch-wiki") => {
             let mut out: Option<PathBuf> = None;
             let mut date = "20261220".to_string();
-            let mut langs = vec!["es", "en", "pt", "ca", "fr", "it"]
+            let mut langs = vec!["es", "en", "pt", "ca", "gl", "fr", "it"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>();

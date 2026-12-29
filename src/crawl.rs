@@ -1317,6 +1317,13 @@ pub fn explore(
             Err(_) => st.queue.push_back(s),
         }
     }
+    // Los sitios de la lista van antes que los descubiertos, también los que
+    // se añaden a la lista con un rastreo ya empezado.
+    let (mut listed, discovered): (VecDeque<Site>, VecDeque<Site>) = std::mem::take(&mut st.queue)
+        .into_iter()
+        .partition(|s| seed_hosts.contains_key(&s.host));
+    listed.extend(discovered);
+    st.queue = listed;
     st.summary.sites_known = st.known.len();
     progress(&format!(
         "exploración: {} sitios conocidos, {} terminados, {} pendientes",

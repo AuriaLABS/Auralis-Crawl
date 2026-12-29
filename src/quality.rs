@@ -73,6 +73,10 @@ pub fn stopwords(lang: &str) -> &'static [&'static str] {
             "de", "la", "el", "i", "que", "a", "en", "les", "els", "per", "amb", "un", "una",
             "del", "es", "no", "va", "al", "són", "més", "però", "com", "seu", "és",
         ],
+        "gl" => &[
+            "de", "a", "o", "que", "e", "do", "da", "en", "un", "para", "con", "non", "unha", "os",
+            "no", "se", "na", "por", "máis", "as", "dos", "como", "pero", "ao", "das", "é", "ou",
+        ],
         "fr" => &[
             "de", "la", "le", "et", "les", "des", "en", "un", "du", "une", "que", "est", "pour",
             "qui", "dans", "par", "plus", "pas", "au", "sur", "ne", "se", "ce", "il", "avec",
@@ -85,7 +89,7 @@ pub fn stopwords(lang: &str) -> &'static [&'static str] {
     }
 }
 
-const LANGS: &[&str] = &["es", "en", "pt", "ca", "fr", "it"];
+const LANGS: &[&str] = &["es", "en", "pt", "ca", "gl", "fr", "it"];
 
 /// Palabras del latín de relleno («lorem ipsum…») que casi no aparecen en
 /// texto real. Tres distintas bastan para tomar la página por una plantilla.
@@ -308,6 +312,17 @@ mod tests {
     fn prose_passes() {
         assert_eq!(check(PROSA, Some("es"), &Params::default()), Ok(()));
         assert_eq!(check(PROSA, None, &Params::default()), Ok(()));
+    }
+
+    #[test]
+    fn galician_prose_passes() {
+        let gl = "A biblioteca municipal abriu onte as súas portas despois de varios meses de obras. \
+                  Os veciños do barrio puideron percorrer as novas salas de lectura, o arquivo histórico \
+                  e o espazo dedicado aos máis pequenos, onde se organizarán obradoiros todas as semanas. \
+                  A directora explicou que o edificio conserva a fachada orixinal e que a reforma \
+                  mellorou a luz natural de todas as plantas, algo que os lectores levaban anos pedindo. \
+                  Tamén anunciou un ciclo de conferencias sobre a historia da cidade para a primavera.";
+        assert_eq!(check(gl, Some("gl"), &Params::default()), Ok(()));
     }
 
     #[test]
