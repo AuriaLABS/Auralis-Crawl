@@ -209,3 +209,75 @@ fn batch_is_deterministic_resumable_and_dedups_across_files() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// Una fuente nueva contra un corpus ya construido: lo que ya está en los
+/// shards de texto de referencia se quita y la referencia no se escribe.
+#[test]
+fn dedup_against_text_shards_drops_what_the_corpus_has() {
+    use auralis_crawl::{dedup, textsig};
+    let root = tmpdir("against");
+    let inputs = make_warcs(&root);
+    let cfg = Config::default();
+    let work = root.join("w");
+    batch::run(&inputs[..1], &work, 1, &cfg, None, |_| {}).unwrap();
+
+    // El corpus ya tiene 3 de las 10 páginas (con otros saltos de línea,
+    // como si las hubiera extraído otra herramienta) y un documento propio.
+    let jsonl = fs::read_to_string(work.join("w0.jsonl")).unwrap();
+    let texts: Vec<String> = jsonl
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(texts.len(), 10);
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let own =
+        "Solo del corpus: la vecina celebró la fiesta del pueblo en la plaza con mucha calma.";
+    let shard = format!(
+        "{}\n\n{}\n\n{own}\n\n",
+        texts[2].replace(". ", ".\n"),
+        texts[5]
+    );
+    fs::write(corpus.join("0000.txt"), shard).unwrap();
+    fs::write(corpus.join("0001.txt"), format!("{}\n\n", texts[7])).unwrap();
+    let refs = root.join("ref");
+    let shards: Vec<PathBuf> = ["0000.txt", "0001.txt"]
+        .iter()
+        .map(|n| corpus.join(n))
+        .collect();
+    let r = textsig::run(&shards, &refs, 2, &dedup::Params::default()).unwrap();
+    assert_eq!((r.files, r.skipped, r.docs), (2, 0, 4));
+    // Sin cambios, al relanzar no se recalcula nada.
+    let again = textsig::run(&shards, &refs, 2, &dedup::Params::default()).unwrap();
+    assert_eq!((again.files, again.skipped), (2, 2));
+
+    let out = root.join("out");
+    let rep = globaldedup::run_against(
+        std::slice::from_ref(&refs),
+        std::slice::from_ref(&work),
+        Some((&out, 4)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        (rep.reference_docs, rep.docs, rep.kept, rep.removed),
+        (4, 10, 7, 3)
+    );
+    let written: String = (0..4)
+        .map(|i| fs::read_to_string(out.join(format!("{i:04}.txt"))).unwrap())
+        .collect();
+    assert!(!written.contains("Solo del corpus"));
+    for (i, t) in texts.iter().enumerate() {
+        assert_eq!(
+            written.contains(t.as_str()),
+            ![2, 5, 7].contains(&i),
+            "página {i}"
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
