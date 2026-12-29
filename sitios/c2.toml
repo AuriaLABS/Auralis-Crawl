@@ -284,14 +284,29 @@ max_pages = 3000
 reason = "Gobierno del Reino Unido (Open Government Licence) [en]"
 
 [[site]]
-host = "www.realacademiagalega.org"
-seeds = ["https://www.realacademiagalega.org/"]
+host = "academia.gal"
+seeds = [
+    "https://academia.gal/",
+    "https://academia.gal/comunicacion/novas",
+    "https://academia.gal/tribuna/todas",
+    "https://academia.gal/letras-galegas",
+    "https://academia.gal/hemeroteca",
+    "https://academia.gal/arquivo",
+]
 max_pages = 3000
-reason = "Real Academia Galega: lingua e literatura galegas [gl]"
+reason = "Real Academia Galega (academia.gal; www.realacademiagalega.org ya no responde): lingua e literatura galegas [gl]"
 
 [[site]]
 host = "consellodacultura.gal"
-seeds = ["https://consellodacultura.gal/"]
+seeds = [
+    "https://consellodacultura.gal/",
+    "https://consellodacultura.gal/libros.php",
+    "https://consellodacultura.gal/libros-tipo.php?tipo=Informe",
+    "https://consellodacultura.gal/ocg/",
+    "https://consellodacultura.gal/album-de-galicia/",
+    "https://consellodacultura.gal/fondos_documentais/hemeroteca/",
+    "https://consellodacultura.gal/fondos_documentais/epistolarios/",
+]
 max_pages = 3000
 reason = "Consello da Cultura Galega: textos e publicacións [gl]"
 
@@ -339,7 +354,12 @@ reason = "Universidade da Coruña [gl]"
 
 [[site]]
 host = "bvg.udc.es"
-seeds = ["https://bvg.udc.es/"]
+# La portada no tiene enlaces: se entra por las fichas de autor.
+seeds = [
+    "https://bvg.udc.es/",
+    "http://www.bvg.udc.es/ficha_autor.jsp?id=VicMart%ED&alias=Vicente+Mart%EDnez+Risco",
+]
+hosts = ["www.bvg.udc.es"]
 max_pages = 3000
 reason = "Biblioteca Virtual Galega: obras en galego [gl]"
 

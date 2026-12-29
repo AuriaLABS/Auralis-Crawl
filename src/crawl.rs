@@ -1207,6 +1207,20 @@ fn retry_site(mark: &str, visited: &Path) -> Retry {
     }
 }
 
+/// ¿Tiene el sitio alguna semilla que no se haya visitado nunca?
+fn has_new_seeds(site: &Site, visited: &Path) -> bool {
+    let seen: HashSet<String> = fs::read_to_string(visited)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.get(2..).map(str::to_string))
+        .collect();
+    site.seeds.iter().any(|u| {
+        Url::parse(u)
+            .map(|u| !seen.contains(canon(u).as_str()))
+            .unwrap_or(false)
+    })
+}
+
 #[derive(PartialEq)]
 enum Retry {
     No,
@@ -1310,6 +1324,15 @@ pub fn explore(
                 st.queue.push_back(s);
             }
             Ok(Retry::Resume) => {
+                let _ = fs::remove_file(&fin);
+                st.queue.push_back(s);
+            }
+            // Un sitio de la lista con semillas nuevas (la lista ha cambiado)
+            // se reanuda para pedirlas.
+            Ok(Retry::No)
+                if seed_hosts.contains_key(&s.host)
+                    && has_new_seeds(&s, &out.join(format!("{stem}.visited"))) =>
+            {
                 let _ = fs::remove_file(&fin);
                 st.queue.push_back(s);
             }
