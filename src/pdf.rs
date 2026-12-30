@@ -137,7 +137,46 @@ pub fn clean(raw: &str) -> String {
         }
     }
     flush(&mut cur, &mut paragraphs);
-    paragraphs.join("\n")
+    rejoin(&paragraphs.join("\n"))
+}
+
+/// Une las líneas que son trozos de un mismo párrafo. Muchos PDF dejan cada
+/// línea del original como un párrafo aparte (pdf-extract separa con líneas
+/// en blanco cuando el interlineado es grande). Se unen una línea y la
+/// siguiente si la primera no acaba en punto y, además, la siguiente empieza
+/// en minúscula o la primera es una línea larga (de lado a lado de la
+/// página, no un título). Las palabras partidas con guion se recomponen.
+/// Vale también para el texto ya guardado de PDF: `batch` lo aplica a los
+/// registros `conversion` de PDF.
+pub fn rejoin(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(prev) = out.last_mut() {
+            let starts_lower = line
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c.is_ascii_digit() && !prev.ends_with('.'));
+            let long = prev.chars().count() >= 55;
+            if !ends_sentence(prev) && (starts_lower || long) {
+                let hyphen = prev.ends_with('-')
+                    && line.chars().next().is_some_and(|c| c.is_lowercase())
+                    && prev.chars().rev().nth(1).is_some_and(|c| c.is_alphabetic());
+                if hyphen {
+                    prev.pop();
+                } else {
+                    prev.push(' ');
+                }
+                prev.push_str(line);
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -165,6 +204,33 @@ mod tests {
         assert!(!t.contains("\n12") && !t.contains("14"), "{t}");
         assert_eq!(t.lines().count(), 3, "{t}");
         assert_eq!(clean("de\u{fb01}nición"), "definición");
+    }
+
+    #[test]
+    fn rejoins_lines_of_a_paragraph() {
+        // Tal como salía un PDF del Arxiu Municipal de Sant Feliu de Guíxols.
+        let t = "Els Tallers d’Història: generant coneixement\n\
+                 Ponència presentada a Barcelona el 9 de juliol de 2018 a les\n\
+                 Sisenes Jornades Educació i Arxius.\n\
+                 El passat curs 2016-2017 els Tallers d’Història van complir 30 anys d’existència\n\
+                 ininterrompuda. Aquest servei pedagògic compta amb la participació fidelitzada dels 8\n\
+                 centres educatius de la ciutat, des d’educació infantil fins a 4t d’ESO. Tradicionalment\n\
+                 s’ha treballat en un equip multidisci-\n\
+                 plinari.";
+        let r = rejoin(t);
+        let lines: Vec<&str> = r.lines().collect();
+        assert_eq!(lines.len(), 3, "{r}");
+        assert_eq!(lines[0], "Els Tallers d’Història: generant coneixement");
+        assert!(
+            lines[1].ends_with("a les Sisenes Jornades Educació i Arxius."),
+            "{r}"
+        );
+        assert!(
+            lines[2].contains("d’existència ininterrompuda. Aquest"),
+            "{r}"
+        );
+        assert!(lines[2].contains("dels 8 centres"), "{r}");
+        assert!(lines[2].ends_with("multidisciplinari."), "{r}");
     }
 
     #[test]
