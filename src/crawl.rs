@@ -56,6 +56,10 @@ pub struct Site {
     /// Leer también los sitemaps (por defecto sí).
     #[serde(default = "yes")]
     pub sitemaps: bool,
+    /// Lenguas que se guardan de este sitio; vacío: las del filtro general.
+    /// Los sitios descubiertos llevan las de `--discover-langs`.
+    #[serde(default)]
+    pub langs: Vec<String>,
 }
 
 fn default_max_pages() -> usize {
@@ -136,6 +140,14 @@ enum LangVerdict {
     /// Poco texto: no se guarda, pero se siguen sus enlaces.
     TooShort,
     Other,
+}
+
+/// Un sitio con lenguas propias solo guarda esas.
+fn site_lang(v: LangVerdict, langs: &[String]) -> LangVerdict {
+    match v {
+        LangVerdict::Keep(l) if !langs.is_empty() && !langs.contains(&l) => LangVerdict::Other,
+        v => v,
+    }
 }
 
 fn judge(filter: &LangFilter, html: &str) -> LangVerdict {
@@ -803,7 +815,7 @@ pub fn crawl_site_into(
             let text = crate::pdf::text(&f.body).unwrap_or_default();
             let lang = match &cfg.lang_filter {
                 None => Some(None),
-                Some(filter) => match judge_text(filter, &text) {
+                Some(filter) => match site_lang(judge_text(filter, &text), &site.langs) {
                     LangVerdict::Keep(l) => Some(Some(l)),
                     LangVerdict::TooShort => {
                         c.report.too_short += 1;
@@ -865,7 +877,7 @@ pub fn crawl_site_into(
         let html = String::from_utf8_lossy(&f.body);
         let keep = match &cfg.lang_filter {
             None => true,
-            Some(filter) => match judge(filter, &html) {
+            Some(filter) => match site_lang(judge(filter, &html), &site.langs) {
                 LangVerdict::Keep(lang) => {
                     *c.report.by_lang.entry(lang).or_default() += 1;
                     true
@@ -1251,6 +1263,9 @@ pub struct ExploreOpts {
     pub per_domain: usize,
     /// Sitios a la vez (cada uno va a su ritmo, una petición cada vez).
     pub jobs: usize,
+    /// Lenguas que se guardan de los sitios descubiertos (vacío: todas las
+    /// del filtro). Un descubierto que no da ninguna se abandona pronto.
+    pub discover_langs: Vec<String>,
 }
 
 impl Default for ExploreOpts {
@@ -1261,6 +1276,7 @@ impl Default for ExploreOpts {
             min_links: 2,
             per_domain: 3,
             jobs: 16,
+            discover_langs: Vec::new(),
         }
     }
 }
@@ -1300,6 +1316,90 @@ fn retry_site(mark: &str, visited: &Path) -> Retry {
     }
 }
 
+/// Hosts enlazados desde las páginas guardadas en `out`, con cuántos sitios
+/// distintos los enlazan y cuántos enlaces, de más a menos. Se guarda en
+/// `candidatos.tsv` y la siguiente vez se lee de ahí.
+pub fn harvest_candidates(out: &Path, jobs: usize) -> io::Result<Vec<(String, u32, u32)>> {
+    let cache = out.join("candidatos.tsv");
+    if let Ok(t) = fs::read_to_string(&cache) {
+        let v: Vec<(String, u32, u32)> = t
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split('\t');
+                Some((
+                    f.next()?.to_string(),
+                    f.next()?.parse().ok()?,
+                    f.next()?.parse().ok()?,
+                ))
+            })
+            .collect();
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    let files = warc_files(out)?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // host enlazado -> (sitios que lo enlazan, enlaces)
+    let total: std::sync::Mutex<HashMap<String, (HashSet<String>, u32)>> = Default::default();
+    std::thread::scope(|sc| {
+        for _ in 0..jobs {
+            sc.spawn(|| {
+                let mut local: HashMap<String, (HashSet<String>, u32)> = HashMap::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    let Ok(reader) = crate::warc::open(f) else {
+                        continue;
+                    };
+                    for rec in reader {
+                        let Ok(rec) = rec else { break };
+                        if rec.warc_type() != Some("response") {
+                            continue;
+                        }
+                        let (Some(uri), Some(resp)) =
+                            (rec.target_uri(), crate::http::Response::parse(&rec.body))
+                        else {
+                            continue;
+                        };
+                        let Ok(base) = Url::parse(uri) else { continue };
+                        let from = base.host_str().unwrap_or_default().to_ascii_lowercase();
+                        let from_d = base_domain(&from);
+                        let html = crate::extract::decode(resp.body, resp.charset().as_deref());
+                        for l in links(&html, &base) {
+                            let h = l.host_str().unwrap_or_default().to_ascii_lowercase();
+                            if h.is_empty() || base_domain(&h) == from_d {
+                                continue;
+                            }
+                            let e = local.entry(h).or_default();
+                            e.0.insert(from.clone());
+                            e.1 += 1;
+                        }
+                    }
+                }
+                let mut t = total.lock().unwrap();
+                for (h, (src, n)) in local {
+                    let e = t.entry(h).or_default();
+                    e.0.extend(src);
+                    e.1 += n;
+                }
+            });
+        }
+    });
+    let mut v: Vec<(String, u32, u32)> = total
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(h, (src, n))| (h, src.len() as u32, n))
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    let mut w = io::BufWriter::new(fs::File::create(&cache)?);
+    for (h, s, n) in &v {
+        writeln!(w, "{h}\t{s}\t{n}")?;
+    }
+    w.flush()?;
+    Ok(v)
+}
+
 /// ¿Tiene el sitio alguna semilla que no se haya visitado nunca?
 fn has_new_seeds(site: &Site, visited: &Path) -> bool {
     let seen: HashSet<String> = fs::read_to_string(visited)
@@ -1323,21 +1423,35 @@ enum Retry {
 
 fn site_line(s: &Site) -> String {
     let clean = |x: &str| x.replace(['\t', '\n', '\r'], " ");
-    format!(
+    let mut line = format!(
         "{}\t{}\t{}\t{}",
         s.host,
         s.max_pages,
         s.seeds.first().map(String::as_str).unwrap_or(""),
         clean(&s.reason)
-    )
+    );
+    if !s.langs.is_empty() {
+        line.push('\t');
+        line.push_str(&s.langs.join(","));
+    }
+    line
 }
 
 fn parse_site_line(line: &str) -> Option<Site> {
-    let mut f = line.splitn(4, '\t');
+    let mut f = line.splitn(5, '\t');
     let host = f.next()?.to_string();
     let max_pages = f.next()?.parse().ok()?;
     let seed = f.next()?.to_string();
     let reason = f.next()?.to_string();
+    let langs: Vec<String> = f
+        .next()
+        .map(|l| {
+            l.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     Some(Site {
         host,
         seeds: vec![seed],
@@ -1346,6 +1460,7 @@ fn parse_site_line(line: &str) -> Option<Site> {
         reason,
         owner: String::new(),
         sitemaps: true,
+        langs,
     })
 }
 
@@ -1463,6 +1578,45 @@ pub fn explore(
         st.queue.len()
     ));
 
+    // Sin nada que hacer y con sitio para más: candidatos nuevos sacados de
+    // los enlaces de todo lo ya guardado (los sitios terminados ya no
+    // descubren nada al no volver a rastrearse).
+    if st.queue.is_empty() && st.known.len() < opts.max_sites {
+        progress("buscando sitios nuevos en los enlaces de lo ya guardado…");
+        let cands = harvest_candidates(out, opts.jobs.max(1))?;
+        let mut added = 0usize;
+        for (h, sources, links) in cands {
+            if st.known.len() >= opts.max_sites {
+                break;
+            }
+            if sources < 2 || denied(&h) || st.known.contains(&h) {
+                continue;
+            }
+            let d = base_domain(&h);
+            if st.per_domain.get(&d).copied().unwrap_or(0) >= opts.per_domain {
+                continue;
+            }
+            let new = Site {
+                host: h.clone(),
+                seeds: vec![format!("https://{h}/")],
+                hosts: Vec::new(),
+                max_pages: opts.discovered_pages,
+                reason: format!("descubierto: enlazado desde {sources} sitios ({links} enlaces)"),
+                owner: String::new(),
+                sitemaps: true,
+                langs: opts.discover_langs.clone(),
+            };
+            writeln!(st.sites_log, "{}", site_line(&new))?;
+            st.known.insert(h);
+            *st.per_domain.entry(d).or_default() += 1;
+            st.queue.push_back(new);
+            added += 1;
+        }
+        st.summary.sites_known = st.known.len();
+        progress(&format!(
+            "{added} sitios nuevos de los enlaces ya guardados"
+        ));
+    }
     let state = Mutex::new(st);
     let cv = Condvar::new();
     let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
@@ -1554,6 +1708,7 @@ pub fn explore(
                                 reason: format!("descubierto: {n} enlaces desde {}", site.host),
                                 owner: String::new(),
                                 sitemaps: true,
+                                langs: opts.discover_langs.clone(),
                             };
                             let line = site_line(&new);
                             if writeln!(g.sites_log, "{line}").is_err() {

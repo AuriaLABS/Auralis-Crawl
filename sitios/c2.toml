@@ -386,3 +386,99 @@ host = "www.sermosgaliza.gal"
 seeds = ["https://www.sermosgaliza.gal/"]
 max_pages = 3000
 reason = "Sermos Galiza: prensa en galego [gl]"
+
+[[site]]
+host = "www.lingua.gal"
+seeds = ["https://www.lingua.gal/"]
+max_pages = 3000
+reason = "Portal da lingua galega (Xunta) [gl]"
+
+[[site]]
+host = "www.amesa.gal"
+seeds = ["https://www.amesa.gal/"]
+max_pages = 3000
+reason = "A Mesa pola Normalización Lingüística [gl]"
+
+[[site]]
+host = "www.cidadedacultura.gal"
+seeds = ["https://www.cidadedacultura.gal/"]
+max_pages = 3000
+reason = "Cidade da Cultura de Galicia [gl]"
+
+[[site]]
+host = "www.museodopobo.gal"
+seeds = ["https://www.museodopobo.gal/"]
+max_pages = 3000
+reason = "Museo do Pobo Galego [gl]"
+
+[[site]]
+host = "www.santiagodecompostela.gal"
+seeds = ["https://www.santiagodecompostela.gal/"]
+max_pages = 3000
+reason = "Concello de Santiago de Compostela [gl]"
+
+[[site]]
+host = "www.coruna.gal"
+seeds = ["https://www.coruna.gal/"]
+max_pages = 3000
+reason = "Concello da Coruña [gl]"
+
+[[site]]
+host = "www.pontevedra.gal"
+seeds = ["https://www.pontevedra.gal/"]
+max_pages = 3000
+reason = "Concello de Pontevedra [gl]"
+
+[[site]]
+host = "www.concellodelugo.gal"
+seeds = ["https://www.concellodelugo.gal/"]
+max_pages = 3000
+reason = "Concello de Lugo [gl]"
+
+[[site]]
+host = "www.depo.gal"
+seeds = ["https://www.depo.gal/"]
+max_pages = 3000
+reason = "Deputación de Pontevedra [gl]"
+
+[[site]]
+host = "www.dacoruna.gal"
+seeds = ["https://www.dacoruna.gal/"]
+max_pages = 3000
+reason = "Deputación da Coruña [gl]"
+
+[[site]]
+host = "www.deputacionlugo.gal"
+seeds = ["https://www.deputacionlugo.gal/"]
+max_pages = 3000
+reason = "Deputación de Lugo [gl]"
+
+[[site]]
+host = "www.editorialgalaxia.gal"
+seeds = ["https://www.editorialgalaxia.gal/"]
+max_pages = 3000
+reason = "Editorial Galaxia [gl]"
+
+[[site]]
+host = "www.xerais.gal"
+seeds = ["https://www.xerais.gal/"]
+max_pages = 3000
+reason = "Edicións Xerais [gl]"
+
+[[site]]
+host = "www.agal-gz.org"
+seeds = ["https://www.agal-gz.org/"]
+max_pages = 3000
+reason = "Associaçom Galega da Língua [gl]"
+
+[[site]]
+host = "www.gciencia.com"
+seeds = ["https://www.gciencia.com/"]
+max_pages = 3000
+reason = "GCiencia: divulgación científica en galego [gl]"
+
+[[site]]
+host = "www.galiciaartabria.org"
+seeds = ["https://www.galiciaartabria.org/"]
+max_pages = 3000
+reason = "Galicia Ártabra [gl]"
