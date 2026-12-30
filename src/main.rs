@@ -41,7 +41,7 @@ uso:
       de descargas simultáneas.
   auralis-crawl crawl --out-dir DIR [--sites SITIOS.toml] [--explore N] [--jobs N]
                       [--langid MODELO.alid --lang es,pt,...] [--contact X] [--delay S]
-                      [--max-pages N] [--discovered-pages N]
+                      [--max-pages N] [--discovered-pages N] [--discover-langs es,gl,...]
       Rastrea la web y guarda WARC en DIR. Sin --sites usa la lista de C2 que
       va dentro del programa. Con --explore N (por defecto 2000; 0 para solo
       la lista) va añadiendo los sitios a los que enlazan las páginas
@@ -536,6 +536,13 @@ fn cmd_crawl(args: &[String]) -> Result<(), String> {
             "--jobs" => opts.jobs = num(need(&mut it, a)?, a)?,
             "--max-pages" => max_pages = Some(num(need(&mut it, a)?, a)?),
             "--discovered-pages" => opts.discovered_pages = num(need(&mut it, a)?, a)?,
+            "--discover-langs" => {
+                opts.discover_langs = need(&mut it, a)?
+                    .split(',')
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            }
             s if pipeline_opt(s, &mut it, &mut pcfg, &mut model_path)? => {}
             s => return Err(format!("opción desconocida: {s}\n{USAGE}")),
         }

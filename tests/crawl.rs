@@ -233,6 +233,7 @@ fn crawls_a_site_with_all_rules() {
         reason: "prueba".into(),
         owner: String::new(),
         sitemaps: true,
+        langs: vec![],
     };
     let cfg = Config {
         contact: "pruebas@example.org".into(),
@@ -340,6 +341,7 @@ fn resumes_without_queue_file() {
         reason: "prueba".into(),
         owner: String::new(),
         sitemaps: false,
+        langs: vec![],
     };
     let cfg = Config {
         contact: "pruebas@example.org".into(),
