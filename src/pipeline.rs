@@ -158,7 +158,12 @@ impl Pipeline {
                 .header("Content-Type")
                 .is_some_and(|c| c.to_ascii_lowercase().starts_with("text/plain"))
         {
-            let text = String::from_utf8_lossy(&rec.body).into_owned();
+            let mut text = String::from_utf8_lossy(&rec.body).into_owned();
+            // Texto de PDF guardado por una versión anterior: se unen las
+            // líneas de cada párrafo (con la actual ya viene unido).
+            if rec.header("WARC-Auralis-Source") == Some("application/pdf") {
+                text = crate::pdf::rejoin(&text);
+            }
             let n = text.lines().count();
             let page = extract::Page {
                 text,
