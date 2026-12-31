@@ -337,19 +337,19 @@ pub struct SiteReport {
     pub warc_files: Vec<String>,
 }
 
-struct HostInfo {
+pub(crate) struct HostInfo {
     robots: Option<Robots>,
     tdm: Vec<TdmRule>,
 }
 
-struct Fetched {
-    status: u16,
-    reason: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Fetched {
+    pub(crate) status: u16,
+    pub(crate) reason: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
-struct Crawler<'a> {
+pub(crate) struct Crawler<'a> {
     cfg: &'a Config,
     agent: ureq::Agent,
     delay: Duration,
@@ -358,7 +358,44 @@ struct Crawler<'a> {
     report: SiteReport,
 }
 
-impl Crawler<'_> {
+impl<'a> Crawler<'a> {
+    /// Un rastreador para un host, con el ritmo y las reglas de siempre.
+    pub(crate) fn new(cfg: &'a Config, host: &str, reason: &str) -> Self {
+        Crawler {
+            cfg,
+            agent: make_agent(cfg),
+            delay: cfg.min_delay,
+            last: None,
+            hosts: HashMap::new(),
+            report: SiteReport {
+                host: host.to_string(),
+                reason: reason.to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// ¿Dejan robots.txt y TDMRep pedir esta URL? `Err` con el motivo.
+    pub(crate) fn permits(&mut self, u: &Url) -> Result<(), &'static str> {
+        if !self.host_info(u) {
+            return Err("sin acceso");
+        }
+        let host = u.host_str().unwrap_or_default().to_string();
+        let hi = &self.hosts[&host];
+        if !hi
+            .robots
+            .as_ref()
+            .unwrap()
+            .allowed(USER_AGENT_PRODUCT, &path_and_query(u))
+        {
+            return Err("robots");
+        }
+        if tdm_reserved(&hi.tdm, u.path()) {
+            return Err("tdm");
+        }
+        Ok(())
+    }
+
     fn wait_turn(&mut self) {
         if let Some(t) = self.last {
             let since = t.elapsed();
@@ -370,7 +407,7 @@ impl Crawler<'_> {
     }
 
     /// Una petición GET, respetando el ritmo. `Err` es un error de red.
-    fn get(&mut self, url: &str) -> Result<Fetched, String> {
+    pub(crate) fn get(&mut self, url: &str) -> Result<Fetched, String> {
         self.wait_turn();
         self.report.requests += 1;
         let resp = match self.agent.get(url).call() {
@@ -479,7 +516,19 @@ impl Crawler<'_> {
     }
 }
 
-fn header<'a>(h: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> + 'a {
+fn make_agent(cfg: &Config) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(&cfg.user_agent())
+        .redirects(0)
+        .timeout_connect(cfg.timeout)
+        .timeout_read(cfg.timeout)
+        .build()
+}
+
+pub(crate) fn header<'a>(
+    h: &'a [(String, String)],
+    name: &str,
+) -> impl Iterator<Item = &'a str> + 'a {
     let name = name.to_string();
     h.iter()
         .filter(move |(k, _)| k.eq_ignore_ascii_case(&name))
@@ -614,12 +663,7 @@ pub fn crawl_site_into(
         None => None,
     };
 
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(&cfg.user_agent())
-        .redirects(0)
-        .timeout_connect(cfg.timeout)
-        .timeout_read(cfg.timeout)
-        .build();
+    let agent = make_agent(cfg);
     let mut c = Crawler {
         cfg,
         agent,

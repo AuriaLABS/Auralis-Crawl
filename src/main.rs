@@ -60,6 +60,14 @@ uso:
       multimodal. No descarga imágenes: deja la URL de la imagen, el texto, la
       página y su licencia (rel=license). Respeta noai, noimageai y TDM, quita
       iconos, textos vacíos y repetidos, y borra datos personales.
+  auralis-crawl images --out-dir DIR [--jobs N] [--max-per-host N] [--max-side PX]
+                       [--contact X] [--delay S] PARES.jsonl[.gz]
+      Descarga las imágenes de los pares, con las mismas reglas que el
+      rastreo (robots.txt y TDMRep del host de la imagen, noai, noimageai y
+      tdm-reservation, al menos 1 s entre peticiones a un host). Las reduce a
+      384 px de lado mayor en JPEG, quita las pequeñas y las repetidas, y las
+      guarda en tar de WebDataset (CLAVE.jpg + CLAVE.json con texto, página y
+      licencia). Al relanzar sigue donde lo dejó.
   auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] [--against REF]... WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan. Con --against
@@ -102,6 +110,7 @@ fn main() -> ExitCode {
         Some("textsig") => cmd_textsig(&args[1..]),
         Some("crawl") => cmd_crawl(&args[1..]),
         Some("pairs") => cmd_pairs(&args[1..]),
+        Some("images") => cmd_images(&args[1..]),
         Some("estado") => cmd_estado(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
@@ -596,6 +605,64 @@ fn cmd_crawl(args: &[String]) -> Result<(), String> {
         summary.sites_known,
         summary.pages_stored,
         start.elapsed().as_secs_f64() / 60.0
+    );
+    Ok(())
+}
+
+fn cmd_images(args: &[String]) -> Result<(), String> {
+    use auralis_crawl::{crawl, images};
+    let mut out: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut contact = crawl::DEFAULT_CONTACT.to_string();
+    let mut delay = 1.0f64;
+    let mut icfg = images::ImageConfig::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out-dir" => out = Some(need(&mut it, a)?.into()),
+            "--contact" => contact = need(&mut it, a)?.clone(),
+            "--delay" => delay = num(need(&mut it, a)?, a)?,
+            "--jobs" => icfg.jobs = num(need(&mut it, a)?, a)?,
+            "--max-per-host" => icfg.max_per_host = num(need(&mut it, a)?, a)?,
+            "--max-side" => icfg.max_side = num(need(&mut it, a)?, a)?,
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => input = Some(s.into()),
+        }
+    }
+    let out = out.ok_or("falta --out-dir")?;
+    let input = input.ok_or("falta el fichero de pares")?;
+    if delay.is_nan() || delay < 1.0 {
+        return Err("--delay no puede bajar de 1 s".into());
+    }
+    if contact.trim().is_empty() {
+        return Err("--contact no puede ir vacío".into());
+    }
+    if icfg.max_side < icfg.min_side {
+        return Err(format!("--max-side no puede bajar de {}", icfg.min_side));
+    }
+    let cfg = crawl::Config {
+        contact,
+        min_delay: std::time::Duration::from_secs_f64(delay),
+        max_page_bytes: 5 << 20,
+        max_pdf_bytes: 0,
+        timeout: std::time::Duration::from_secs(30),
+        lang_filter: None,
+    };
+    eprintln!("user-agent: {}", cfg.user_agent());
+    let start = std::time::Instant::now();
+    let r = images::download(&input, &out, &cfg, &icfg, &|m| eprintln!("{m}"))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    eprintln!(
+        "imágenes terminado: {} guardadas ({:.0} MB) de {} intentos en {} hosts, {:.0} min",
+        r.saved,
+        r.bytes as f64 / 1e6,
+        r.tried,
+        r.hosts,
+        start.elapsed().as_secs_f64() / 60.0
+    );
+    eprintln!(
+        "  robots: {}, tdm/noai: {}, sin acceso: {}, errores http: {}, no imagen: {}, ilegibles: {}, pequeñas: {}, repetidas: {}, con licencia: {}",
+        r.skipped_robots, r.skipped_tdm_noai, r.unreachable, r.http_errors, r.not_image, r.undecodable, r.too_small, r.duplicate, r.with_license
     );
     Ok(())
 }

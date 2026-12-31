@@ -28,6 +28,7 @@ pub mod dedup;
 pub mod extract;
 pub mod globaldedup;
 pub mod http;
+pub mod images;
 pub mod langid;
 pub mod pairs;
 pub mod pdf;
