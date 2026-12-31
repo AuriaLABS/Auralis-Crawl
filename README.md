@@ -43,6 +43,11 @@ target/release/auralis-crawl dedup --out-dir c2 --shards 64 trabajo-0 trabajo-1 
 # hasta 2000 sitios, solo páginas en las lenguas de C2 (se reanuda al relanzar)
 target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
+
+# Y sus imágenes: robots.txt y TDMRep del host de la imagen, noai/noimageai,
+# 1 s por host; reducidas a 384 px en JPEG, en tar de WebDataset
+# (CLAVE.jpg + CLAVE.json con texto, página y licencia). Reanudable.
+target/release/auralis-crawl images --out-dir imagenes --jobs 48 pares.jsonl.gz
 target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 
