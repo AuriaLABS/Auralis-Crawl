@@ -69,11 +69,13 @@ uso:
       guarda en tar de WebDataset (CLAVE.jpg + CLAVE.json con texto, página y
       licencia). Al relanzar sigue donde lo dejó.
   auralis-crawl commons --out-dir DIR [--date FECHA] [--chunks N] [--langs es,gl,...]
+                        [--langid MODELO.alid]
                         [FICHERO.json.bz2...]
       Pares imagen-texto de Wikimedia Commons, del volcado de CirrusSearch
       (commonswiki_file), sin rastrear el sitio: pies y descripciones escritos
       por personas en esas lenguas, con la licencia libre de cada imagen
-      (CC0, dominio público, CC BY, CC BY-SA). Un DIR/commons-NNNNN.jsonl.gz
+      (CC0, dominio público, CC BY, CC BY-SA). Con --langid quita los textos
+      que están claramente en otra lengua que la declarada. Un DIR/commons-NNNNN.jsonl.gz
       por trozo e informe.json por lengua y licencia. Sin ficheros, lee los
       trozos en streaming desde dumps.wikimedia.org (sin --date, del volcado
       más reciente). Reanudable por trozo.
@@ -688,9 +690,11 @@ fn cmd_commons(args: &[String]) -> Result<(), String> {
         .map(|s| s.to_string())
         .collect();
     let mut files: Vec<String> = Vec::new();
+    let mut model: Option<Model> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--langid" => model = Some(load_model(need(&mut it, a)?)?),
             "--out-dir" => out = Some(need(&mut it, a)?.into()),
             "--date" => date = Some(need(&mut it, a)?.clone()),
             "--chunks" => chunks = num(need(&mut it, a)?, a)?,
@@ -762,7 +766,7 @@ fn cmd_commons(args: &[String]) -> Result<(), String> {
         let mut gz =
             flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::best());
         let mut r = commons::Report::default();
-        let res = commons::extract(lines, &langs, 128, &mut gz, &mut r);
+        let res = commons::extract(lines, &langs, 128, model.as_ref(), &mut gz, &mut r);
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp);
             // Sin el trozo (404 tras el último): se acaba.
@@ -817,6 +821,7 @@ fn add_commons(t: &mut auralis_crawl::commons::Report, v: &serde_json::Value) {
     t.too_small += n("too_small");
     t.no_text += n("no_text");
     t.no_free_license += n("no_free_license");
+    t.wrong_lang += n("wrong_lang");
     t.images_with_pairs += n("images_with_pairs");
     t.pairs += n("pairs");
     t.pii_redactions += n("pii_redactions");

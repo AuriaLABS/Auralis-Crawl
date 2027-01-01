@@ -13,6 +13,7 @@
 //! La salida tiene el formato de `pairs` (una línea JSON por par) y un informe
 //! por lengua y licencia. No descarga imágenes.
 
+use crate::langid::Model;
 use crate::remote::{Fetcher, ResumableReader};
 use bzip2::read::MultiBzDecoder;
 use serde::Serialize;
@@ -87,6 +88,8 @@ pub struct Report {
     pub too_small: u64,
     pub no_text: u64,
     pub no_free_license: u64,
+    /// Textos en otra lengua que la declarada (con modelo de lengua).
+    pub wrong_lang: u64,
     pub images_with_pairs: u64,
     pub pairs: u64,
     pub pii_redactions: u64,
@@ -213,6 +216,7 @@ fn lang_template<'a>(src: &'a str, lang: &str) -> Option<&'a str> {
 pub fn strip_wiki(s: &str) -> String {
     let s = s.trim();
     let s = s.strip_prefix("1=").unwrap_or(s);
+    let s = &keep_link_templates(s);
     let mut out = String::new();
     let b: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -285,6 +289,39 @@ pub fn strip_wiki(s: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `{{w|destino|texto}}` y `{{w|texto}}` (enlaces a Wikipedia) → texto.
+fn keep_link_templates(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(i) = ["{{w|", "{{wikipedia|"]
+            .iter()
+            .filter_map(|p| lower.find(p).map(|i| (i, p.len())))
+            .min()
+        else {
+            break;
+        };
+        let (i, plen) = i;
+        let after = &rest[i + plen..];
+        match after.find("}}") {
+            Some(j) if !after[..j].contains("{{") => {
+                out.push_str(&rest[..i]);
+                let args: Vec<&str> = after[..j].split('|').collect();
+                let shown = args.last().copied().unwrap_or("");
+                out.push_str(shown.split_once('=').map_or(shown, |(_, v)| v));
+                rest = &after[j + 2..];
+            }
+            _ => {
+                out.push_str(&rest[..i + plen]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn good_text(t: &str) -> bool {
     let n = t.chars().count();
     (10..=600).contains(&n) && t.chars().filter(|c| c.is_alphabetic()).count() * 2 >= n
@@ -302,7 +339,28 @@ fn file_url(title: &str) -> (String, String) {
 }
 
 /// Pares de un documento del índice.
-pub fn doc_pairs(doc: &Value, langs: &[String], min_side: u32, r: &mut Report) -> Vec<CommonsPair> {
+/// ¿Es inglés un texto declarado en otra lengua? En Commons hay
+/// descripciones en inglés dentro de `{{es|...}}`. Se comprueba solo eso:
+/// los nombres propios extranjeros despistan al detector en cualquier otra
+/// dirección. Solo textos de 6 palabras o más, con el detector seguro
+/// (margen de 0,08).
+pub fn wrong_lang(model: &Model, lang: &str, text: &str) -> bool {
+    if lang == "en" || text.split_whitespace().count() < 6 {
+        return false;
+    }
+    match model.guess(text) {
+        Some(g) => g.lang == "en" && g.margin >= 0.08,
+        None => false,
+    }
+}
+
+pub fn doc_pairs(
+    doc: &Value,
+    langs: &[String],
+    min_side: u32,
+    model: Option<&Model>,
+    r: &mut Report,
+) -> Vec<CommonsPair> {
     r.docs += 1;
     if doc.get("namespace").and_then(Value::as_u64) != Some(6) {
         return Vec::new();
@@ -335,7 +393,12 @@ pub fn doc_pairs(doc: &Value, langs: &[String], min_side: u32, r: &mut Report) -
         if let Some(arr) = desc.and_then(|d| d.get(l)).and_then(Value::as_array) {
             for v in arr {
                 if let Some(s) = v.as_str() {
-                    texts.push((l.clone(), "caption", s.trim().to_string()));
+                    let s = if s.contains("{{") || s.contains("[[") {
+                        strip_wiki(s)
+                    } else {
+                        s.trim().to_string()
+                    };
+                    texts.push((l.clone(), "caption", s));
                 }
             }
         }
@@ -344,6 +407,11 @@ pub fn doc_pairs(doc: &Value, langs: &[String], min_side: u32, r: &mut Report) -
         }
     }
     texts.retain(|(_, _, t)| good_text(t));
+    if let Some(m) = model {
+        let before = texts.len();
+        texts.retain(|(l, _, t)| !wrong_lang(m, l, t));
+        r.wrong_lang += (before - texts.len()) as u64;
+    }
     if texts.is_empty() {
         r.no_text += 1;
         return Vec::new();
@@ -388,6 +456,7 @@ pub fn extract(
     lines: impl Iterator<Item = io::Result<String>>,
     langs: &[String],
     min_side: u32,
+    model: Option<&Model>,
     out: &mut dyn Write,
     r: &mut Report,
 ) -> io::Result<()> {
@@ -406,7 +475,7 @@ pub fn extract(
                 eprintln!("  campos: {}", keys.join(", "));
             }
         }
-        for p in doc_pairs(&doc, langs, min_side, r) {
+        for p in doc_pairs(&doc, langs, min_side, model, r) {
             serde_json::to_writer(&mut *out, &p)?;
             out.write_all(b"\n")?;
         }
@@ -443,6 +512,32 @@ mod tests {
     }
 
     #[test]
+    fn english_inside_other_lang() {
+        let mut t = crate::langid::Trainer::new(1 << 12);
+        for _ in 0..30 {
+            t.add("en", "the view of the old bridge over the river from the north bank at sunset with the town behind");
+            t.add("es", "vista del puente viejo sobre el río desde la orilla norte al atardecer con el pueblo detrás");
+        }
+        let m = t.finish();
+        assert!(wrong_lang(
+            &m,
+            "es",
+            "The old bridge over the river at sunset with the town"
+        ));
+        assert!(!wrong_lang(
+            &m,
+            "es",
+            "El puente viejo sobre el río al atardecer con el pueblo"
+        ));
+        assert!(!wrong_lang(&m, "es", "Old bridge"), "corto");
+        assert!(!wrong_lang(
+            &m,
+            "en",
+            "The old bridge over the river at sunset"
+        ));
+    }
+
+    #[test]
     fn licenses() {
         assert_eq!(
             template_license("Template:Cc-by-sa-4.0").unwrap().0,
@@ -471,13 +566,20 @@ mod tests {
         let src = "{{Information |description={{es|1=Puente {{w|romano}} sobre el río}} {{gl|Ponte romana sobre o río Miño}} |source=own}}";
         assert_eq!(
             strip_wiki(lang_template(src, "es").unwrap()),
-            "Puente sobre el río"
+            "Puente romano sobre el río"
         );
         assert_eq!(
             strip_wiki(lang_template(src, "gl").unwrap()),
             "Ponte romana sobre o río Miño"
         );
         assert!(lang_template(src, "pt").is_none());
+        assert_eq!(
+            strip_wiki(
+                "Plage de la Caravelle in {{w|Sainte-Anne, Guadeloupe|Sainte-Anne}}, Guadeloupe"
+            ),
+            "Plage de la Caravelle in Sainte-Anne, Guadeloupe"
+        );
+        assert_eq!(strip_wiki("Faro de {{W|Fisterra}}"), "Faro de Fisterra");
     }
 
     #[test]
@@ -494,7 +596,7 @@ mod tests {
             "template": ["Template:Information", "Template:Self", "Template:Cc-by-sa-4.0"]
         });
         let mut r = Report::default();
-        let p = doc_pairs(&doc, &langs, 128, &mut r);
+        let p = doc_pairs(&doc, &langs, 128, None, &mut r);
         assert_eq!(p.len(), 2, "{p:?}");
         assert_eq!(p[0].lang, "es");
         assert_eq!(p[0].source, "caption");
@@ -510,20 +612,20 @@ mod tests {
         // Sin licencia libre, pequeña, o que no es imagen: fuera.
         let mut nolic = doc.clone();
         nolic["template"] = serde_json::json!(["Template:Information", "Template:GFDL"]);
-        assert!(doc_pairs(&nolic, &langs, 128, &mut r).is_empty());
+        assert!(doc_pairs(&nolic, &langs, 128, None, &mut r).is_empty());
         assert_eq!(r.no_free_license, 1);
         let mut small = doc.clone();
         small["file_width"] = serde_json::json!(100);
-        assert!(doc_pairs(&small, &langs, 128, &mut r).is_empty());
+        assert!(doc_pairs(&small, &langs, 128, None, &mut r).is_empty());
         let mut svg = doc.clone();
         svg["file_media_type"] = serde_json::json!("DRAWING");
-        assert!(doc_pairs(&svg, &langs, 128, &mut r).is_empty());
+        assert!(doc_pairs(&svg, &langs, 128, None, &mut r).is_empty());
         // Licencia por declaración estructurada.
         let mut st = doc.clone();
         st["template"] = serde_json::json!([]);
         st["statement_keywords"] = serde_json::json!(["P275=Q6938433"]);
         assert_eq!(
-            doc_pairs(&st, &langs, 128, &mut r)[0].license_name,
+            doc_pairs(&st, &langs, 128, None, &mut r)[0].license_name,
             "CC0-1.0"
         );
     }
@@ -540,6 +642,7 @@ mod tests {
             lines.into_iter(),
             &["gl".to_string()],
             128,
+            None,
             &mut out,
             &mut r,
         )
