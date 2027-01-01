@@ -21,6 +21,7 @@
 //! Diseño y reglas de uso: `docs/DESIGN.md`.
 
 pub mod batch;
+pub mod commons;
 pub mod compact;
 pub mod content;
 pub mod crawl;
