@@ -68,6 +68,15 @@ uso:
       384 px de lado mayor en JPEG, quita las pequeñas y las repetidas, y las
       guarda en tar de WebDataset (CLAVE.jpg + CLAVE.json con texto, página y
       licencia). Al relanzar sigue donde lo dejó.
+  auralis-crawl commons --out-dir DIR [--date FECHA] [--chunks N] [--langs es,gl,...]
+                        [FICHERO.json.bz2...]
+      Pares imagen-texto de Wikimedia Commons, del volcado de CirrusSearch
+      (commonswiki_file), sin rastrear el sitio: pies y descripciones escritos
+      por personas en esas lenguas, con la licencia libre de cada imagen
+      (CC0, dominio público, CC BY, CC BY-SA). Un DIR/commons-NNNNN.jsonl.gz
+      por trozo e informe.json por lengua y licencia. Sin ficheros, lee los
+      trozos en streaming desde dumps.wikimedia.org (sin --date, del volcado
+      más reciente). Reanudable por trozo.
   auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] [--against REF]... WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan. Con --against
@@ -111,6 +120,7 @@ fn main() -> ExitCode {
         Some("crawl") => cmd_crawl(&args[1..]),
         Some("pairs") => cmd_pairs(&args[1..]),
         Some("images") => cmd_images(&args[1..]),
+        Some("commons") => cmd_commons(&args[1..]),
         Some("estado") => cmd_estado(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
@@ -665,6 +675,162 @@ fn cmd_images(args: &[String]) -> Result<(), String> {
         r.skipped_robots, r.skipped_tdm_noai, r.unreachable, r.http_errors, r.not_image, r.undecodable, r.too_small, r.duplicate, r.with_license
     );
     Ok(())
+}
+
+fn cmd_commons(args: &[String]) -> Result<(), String> {
+    use auralis_crawl::{commons, remote};
+    use std::sync::Arc;
+    let mut out: Option<PathBuf> = None;
+    let mut date: Option<String> = None;
+    let mut chunks: usize = usize::MAX;
+    let mut langs: Vec<String> = ["es", "gl", "ca", "pt", "en", "fr", "it", "eu", "ast"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut files: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out-dir" => out = Some(need(&mut it, a)?.into()),
+            "--date" => date = Some(need(&mut it, a)?.clone()),
+            "--chunks" => chunks = num(need(&mut it, a)?, a)?,
+            "--langs" => {
+                langs = need(&mut it, a)?
+                    .split(',')
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            }
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => files.push(s.to_string()),
+        }
+    }
+    let out = out.ok_or("falta --out-dir")?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let fetcher = Arc::new(remote::Fetcher::default());
+    let sources: Vec<String> = if files.is_empty() {
+        let date = match date {
+            Some(d) => d,
+            None => {
+                let d = commons::latest_date()?;
+                eprintln!("volcado de {d}");
+                d
+            }
+        };
+        // Los trozos van por número: no se mezclan volcados de fechas distintas.
+        let stamp = out.join("fecha.txt");
+        match std::fs::read_to_string(&stamp) {
+            Ok(prev) if prev.trim() != date => {
+                return Err(format!(
+                    "{} tiene trozos del volcado {}, no de {date}: usa otra carpeta o --date {}",
+                    out.display(),
+                    prev.trim(),
+                    prev.trim()
+                ))
+            }
+            Ok(_) => {}
+            Err(_) => std::fs::write(&stamp, &date).map_err(|e| e.to_string())?,
+        }
+        (0..chunks.min(100_000))
+            .map(|n| commons::chunk_url(&date, n))
+            .collect()
+    } else {
+        files
+    };
+    let report_path = out.join("informe.json");
+    let mut total = commons::Report::default();
+    let mut done = 0usize;
+    for (n, src) in sources.iter().enumerate() {
+        let dest = out.join(format!("commons-{n:05}.jsonl.gz"));
+        let rep = out.join(format!("commons-{n:05}.informe.json"));
+        if dest.exists() && rep.exists() {
+            if let Ok(r) = std::fs::read(&rep) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r) {
+                    add_commons(&mut total, &v);
+                }
+            }
+            done += 1;
+            continue;
+        }
+        eprintln!("{src}");
+        let lines = match commons::open_chunk(src, &fetcher) {
+            Ok(l) => l,
+            Err(e) => return Err(format!("{src}: {e}")),
+        };
+        let tmp = out.join(format!("commons-{n:05}.jsonl.gz.tmp"));
+        let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut gz =
+            flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::best());
+        let mut r = commons::Report::default();
+        let res = commons::extract(lines, &langs, 128, &mut gz, &mut r);
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            // Sin el trozo (404 tras el último): se acaba.
+            if done > 0 && files_is_remote(src) && r.docs == 0 {
+                eprintln!("no hay más trozos ({e})");
+                break;
+            }
+            return Err(format!("{src}: {e}"));
+        }
+        gz.finish()
+            .and_then(|mut w| w.flush())
+            .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        std::fs::write(&rep, serde_json::to_vec_pretty(&r).unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "  {} imágenes, {} con pares, {} pares; {:?}",
+            r.images, r.images_with_pairs, r.pairs, r.by_lang
+        );
+        add_commons(&mut total, &serde_json::to_value(&r).unwrap_or_default());
+        done += 1;
+        std::fs::write(
+            &report_path,
+            serde_json::to_vec_pretty(&total).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    std::fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&total).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    eprintln!(
+        "commons terminado: {done} trozos, {} imágenes, {} con pares, {} pares",
+        total.images, total.images_with_pairs, total.pairs
+    );
+    eprintln!("  por lengua: {:?}", total.by_lang);
+    eprintln!("  por licencia: {:?}", total.by_license);
+    Ok(())
+}
+
+fn files_is_remote(s: &str) -> bool {
+    auralis_crawl::remote::is_url(s)
+}
+
+/// Suma un informe de trozo (en JSON) al total.
+fn add_commons(t: &mut auralis_crawl::commons::Report, v: &serde_json::Value) {
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    t.docs += n("docs");
+    t.files += n("files");
+    t.images += n("images");
+    t.too_small += n("too_small");
+    t.no_text += n("no_text");
+    t.no_free_license += n("no_free_license");
+    t.images_with_pairs += n("images_with_pairs");
+    t.pairs += n("pairs");
+    t.pii_redactions += n("pii_redactions");
+    for (k, m) in [
+        ("by_lang", &mut t.by_lang),
+        ("by_license", &mut t.by_license),
+        ("by_source", &mut t.by_source),
+    ] {
+        if let Some(o) = v.get(k).and_then(|x| x.as_object()) {
+            for (kk, vv) in o {
+                *m.entry(kk.clone()).or_default() += vv.as_u64().unwrap_or(0);
+            }
+        }
+    }
 }
 
 fn cmd_estado(args: &[String]) -> Result<(), String> {

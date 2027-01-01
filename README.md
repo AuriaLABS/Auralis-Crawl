@@ -48,6 +48,10 @@ target/release/auralis-crawl crawl --out-dir rastreo --explore 2000 \
 # 1 s por host; reducidas a 384 px en JPEG, en tar de WebDataset
 # (CLAVE.jpg + CLAVE.json con texto, página y licencia). Reanudable.
 target/release/auralis-crawl images --out-dir imagenes --jobs 48 pares.jsonl.gz
+
+# Pares de Wikimedia Commons, del volcado de CirrusSearch (sin rastrear):
+# pies y descripciones en es, gl, ca…, solo con licencia libre por imagen
+target/release/auralis-crawl commons --out-dir commons --chunks 1
 target/release/auralis-crawl batch --work-dir rastreo-batch --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
 
