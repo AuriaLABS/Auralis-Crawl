@@ -35,6 +35,9 @@ pub struct ImageConfig {
     pub max_per_host: usize,
     /// Hosts a la vez.
     pub jobs: usize,
+    /// Páginas de estos hosts no (sitios con reserva de TDM): sus pares se
+    /// saltan.
+    pub exclude_pages: HashSet<String>,
 }
 
 impl Default for ImageConfig {
@@ -45,6 +48,7 @@ impl Default for ImageConfig {
             quality: 80,
             max_per_host: 3000,
             jobs: 48,
+            exclude_pages: HashSet::new(),
         }
     }
 }
@@ -202,6 +206,15 @@ fn key(url: &str) -> String {
 
 /// Lee los pares y los agrupa por host de la imagen, con el tope por host.
 pub fn load_pairs(path: &Path, max_per_host: usize) -> io::Result<BTreeMap<String, Vec<Pair>>> {
+    load_pairs_excluding(path, max_per_host, &HashSet::new())
+}
+
+/// Como [`load_pairs`], sin los pares de páginas de los hosts de `exclude`.
+pub fn load_pairs_excluding(
+    path: &Path,
+    max_per_host: usize,
+    exclude: &HashSet<String>,
+) -> io::Result<BTreeMap<String, Vec<Pair>>> {
     let f = fs::File::open(path)?;
     let r: Box<dyn Read> = if path.to_string_lossy().ends_with(".gz") {
         Box::new(flate2::read::MultiGzDecoder::new(f))
@@ -222,6 +235,15 @@ pub fn load_pairs(path: &Path, max_per_host: usize) -> io::Result<BTreeMap<Strin
         };
         if denied(&h) {
             continue;
+        }
+        if !exclude.is_empty() {
+            let ph = Url::parse(&p.page_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_default();
+            if exclude.contains(&ph) {
+                continue;
+            }
         }
         let v = by_host.entry(h).or_default();
         if v.len() < max_per_host {
@@ -439,7 +461,7 @@ pub fn download(
     progress: &(dyn Fn(&str) + Sync),
 ) -> io::Result<Report> {
     fs::create_dir_all(out)?;
-    let by_host = load_pairs(pairs_path, icfg.max_per_host)?;
+    let by_host = load_pairs_excluding(pairs_path, icfg.max_per_host, &icfg.exclude_pages)?;
     let mut hosts: Vec<(String, Vec<Pair>)> = by_host.into_iter().collect();
     hosts.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     let total: usize = hosts.iter().map(|h| h.1.len()).sum();

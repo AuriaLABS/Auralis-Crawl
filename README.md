@@ -10,8 +10,12 @@ procedencia de cada documento y respetando las exclusiones de sus autores.
   aplica reglas de calidad, detecta la lengua con un modelo
   propio, borra datos personales, deduplica y escribe shards para
   `auralis dataset build`.
-- **Rastreador dirigido** (en diseño): solo dominios aprobados, robots.txt y
-  reservas TDM obligatorios.
+- **Rastreador**: robots.txt, TDMRep, `noai`/`noimageai` y al menos 1 s
+  entre peticiones a un sitio. También respeta las reservas de minería de
+  textos y datos **escritas** en las páginas (art. 67.3 TRLPI, art. 4 de la
+  Directiva 2019/790, avisos legales): pide pronto el aviso legal y deja el
+  sitio entero al ver una. `reservas` las busca en lo ya rastreado y
+  `dedup`, `pairs` e `images` dejan fuera esos sitios con `--exclude-hosts`.
 
 Diseño, reglas y estado: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -63,6 +67,12 @@ target/release/auralis-crawl dedup --against c2m-ref --out-dir c2m-crawl --shard
 # Pares imagen-texto (alt y figcaption) de los WARC, para la etapa multimodal
 target/release/auralis-crawl pairs --out pares.jsonl.gz --list lista-warc.txt \
     --langid idioma.alid --lang es,en,pt,ca,gl,fr,it
+
+# Sitios con reserva de TDM escrita en lo ya rastreado, y el corpus sin
+# ellos ni los avisos repetidos en varias páginas del mismo sitio
+target/release/auralis-crawl reservas --out reservas.tsv rastreo
+target/release/auralis-crawl dedup --exclude-hosts reservas.tsv --repeated-lines 3 \
+    --out-dir shards --shards 16 rastreo-batch
 
 # Contenido principal de una página, y por qué se descarta cada bloque
 target/release/auralis-crawl html pagina.html --all
