@@ -55,13 +55,13 @@ uso:
       por qué hay sitios sin páginas). crawl lo escribe además en
       DIR/estado.txt cada minuto.
   auralis-crawl pairs --out PARES.jsonl[.gz] [--langid MODELO.alid --lang es,...]
-                      [--list RUTAS] WARC...
+                      [--list RUTAS] [--exclude-hosts reservas.tsv] WARC...
       Pares imagen-texto (alt o figcaption) de las páginas HTML, para la etapa
       multimodal. No descarga imágenes: deja la URL de la imagen, el texto, la
       página y su licencia (rel=license). Respeta noai, noimageai y TDM, quita
       iconos, textos vacíos y repetidos, y borra datos personales.
   auralis-crawl images --out-dir DIR [--jobs N] [--max-per-host N] [--max-side PX]
-                       [--contact X] [--delay S] PARES.jsonl[.gz]
+                       [--contact X] [--delay S] [--exclude-hosts reservas.tsv] PARES.jsonl[.gz]
       Descarga las imágenes de los pares, con las mismas reglas que el
       rastreo (robots.txt y TDMRep del host de la imagen, noai, noimageai y
       tdm-reservation, al menos 1 s entre peticiones a un host). Las reduce a
@@ -79,11 +79,21 @@ uso:
       por trozo e informe.json por lengua y licencia. Sin ficheros, lee los
       trozos en streaming desde dumps.wikimedia.org (sin --date, del volcado
       más reciente). Reanudable por trozo.
-  auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] [--against REF]... WORKDIR...
+  auralis-crawl dedup [--out-dir DIR --shards N] [--out FICHERO.jsonl] [--against REF]...
+                      [--exclude-hosts reservas.tsv]... [--repeated-lines N] WORKDIR...
       Deduplicación global de uno o varios directorios de batch, por este
       orden de prioridad. Escribe los documentos que se quedan. Con --against
       (de textsig) quita además lo que se parezca a un corpus ya construido,
-      que tiene prioridad y no se escribe.
+      que tiene prioridad y no se escribe. Con --exclude-hosts no escribe los
+      documentos de esos sitios (reservas de TDM, de reservas o de crawl).
+      Con --repeated-lines N quita las líneas que salen en N o más páginas
+      del mismo sitio (avisos de cookies, pies, menús); 3 va bien.
+  auralis-crawl reservas [--jobs N] [--out reservas.tsv] DIR_O_WARC...
+      Busca en las páginas ya rastreadas (texto entero, pie incluido) las
+      reservas de minería de textos y datos escritas (art. 67.3 TRLPI, art. 4
+      de la Directiva 2019/790, avisos legales) y escribe los sitios en
+      reservas.tsv, con la regla, la URL y el trozo. crawl ya deja de rastrear
+      un sitio al verla y lo anota en DIR/reservas.tsv.
   auralis-crawl textsig --out-dir REF [--jobs N] SHARD.txt...
       Firmas MinHash de shards de texto de Auralis (un documento por bloque,
       separados por una línea vacía), para dedup --against. Al relanzar salta
@@ -123,6 +133,7 @@ fn main() -> ExitCode {
         Some("pairs") => cmd_pairs(&args[1..]),
         Some("images") => cmd_images(&args[1..]),
         Some("commons") => cmd_commons(&args[1..]),
+        Some("reservas") => cmd_reservas(&args[1..]),
         Some("estado") => cmd_estado(&args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
@@ -631,6 +642,7 @@ fn cmd_images(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--exclude-hosts" => icfg.exclude_pages.extend(read_exclude(need(&mut it, a)?)?),
             "--out-dir" => out = Some(need(&mut it, a)?.into()),
             "--contact" => contact = need(&mut it, a)?.clone(),
             "--delay" => delay = num(need(&mut it, a)?, a)?,
@@ -838,6 +850,63 @@ fn add_commons(t: &mut auralis_crawl::commons::Report, v: &serde_json::Value) {
     }
 }
 
+fn cmd_reservas(args: &[String]) -> Result<(), String> {
+    use auralis_crawl::{crawl, tdmtext};
+    let mut jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut out = PathBuf::from("reservas.tsv");
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--jobs" => jobs = num(need(&mut it, a)?, a)?,
+            "--out" => out = need(&mut it, a)?.into(),
+            s if s.starts_with("--") => return Err(format!("opción desconocida: {s}\n{USAGE}")),
+            s => inputs.push(s.into()),
+        }
+    }
+    if inputs.is_empty() {
+        return Err(format!("falta un directorio o WARC\n{USAGE}"));
+    }
+    let mut files = Vec::new();
+    for p in &inputs {
+        if p.is_dir() {
+            files.extend(crawl::warc_files(p).map_err(|e| format!("{}: {e}", p.display()))?);
+        } else {
+            files.push(p.clone());
+        }
+    }
+    eprintln!("{} WARC, {jobs} hilos", files.len());
+    let start = std::time::Instant::now();
+    let n = files.len();
+    let t = tdmtext::scan_warcs(&files, jobs, &|i| eprintln!("  {i} de {n}"));
+    let mut text = String::new();
+    for (h, r) in &t.reserved {
+        text.push_str(&tdmtext::tsv_line(h, r));
+        text.push('\n');
+        eprintln!("{h}: {} ({})", r.rule, r.url);
+    }
+    std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
+    eprintln!(
+        "{} sitios con reserva escrita, en {:.0} min; lista en {}",
+        t.reserved.len(),
+        start.elapsed().as_secs_f64() / 60.0,
+        out.display()
+    );
+    Ok(())
+}
+
+/// Hosts de un `reservas.tsv`.
+fn read_exclude(p: &str) -> Result<std::collections::HashSet<String>, String> {
+    auralis_crawl::tdmtext::read_hosts(std::path::Path::new(p)).map_err(|e| format!("{p}: {e}"))
+}
+
+fn url_host(u: &str) -> String {
+    url::Url::parse(u)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
 fn cmd_estado(args: &[String]) -> Result<(), String> {
     let dir = args.first().ok_or("uso: auralis-crawl estado DIR")?;
     let s = auralis_crawl::status::summarize(std::path::Path::new(dir))
@@ -852,10 +921,12 @@ fn cmd_pairs(args: &[String]) -> Result<(), String> {
     let mut pcfg = Config::default();
     let mut model_path: Option<String> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut exclude: std::collections::HashSet<String> = Default::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => out = Some(need(&mut it, a)?.clone()),
+            "--exclude-hosts" => exclude.extend(read_exclude(need(&mut it, a)?)?),
             "--list" => {
                 let l = need(&mut it, a)?;
                 let text = std::fs::read_to_string(l).map_err(|e| format!("{l}: {e}"))?;
@@ -902,6 +973,9 @@ fn cmd_pairs(args: &[String]) -> Result<(), String> {
                 }
             };
             for p in ex.record(&rec) {
+                if !exclude.is_empty() && exclude.contains(&url_host(&p.page_url)) {
+                    continue;
+                }
                 let line = serde_json::to_string(&p).map_err(|e| e.to_string())?;
                 writeln!(w, "{line}").map_err(|e| e.to_string())?;
             }
@@ -922,9 +996,19 @@ fn cmd_dedup(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut against: Vec<PathBuf> = Vec::new();
+    let mut exclude: std::collections::HashSet<String> = Default::default();
+    let mut repeated: u32 = 0;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--exclude-hosts" => {
+                let p = need(&mut it, a)?;
+                exclude.extend(
+                    auralis_crawl::tdmtext::read_hosts(std::path::Path::new(p))
+                        .map_err(|e| format!("{p}: {e}"))?,
+                )
+            }
+            "--repeated-lines" => repeated = num(need(&mut it, a)?, a)?,
             "--out-dir" => out_dir = Some(need(&mut it, a)?.into()),
             "--shards" => shards = Some(num(need(&mut it, a)?, a)?),
             "--out" => out = Some(need(&mut it, a)?.into()),
@@ -946,8 +1030,25 @@ fn cmd_dedup(args: &[String]) -> Result<(), String> {
         (Some(d), Some(n)) => Some((d.as_path(), n)),
         _ => None,
     };
-    let r = globaldedup::run_against(&against, &dirs, shard_arg, out.as_deref())
+    let wopts = globaldedup::WriteOpts {
+        exclude: exclude.clone(),
+        repeated_lines: repeated,
+    };
+    let r = globaldedup::run_with(&against, &dirs, shard_arg, out.as_deref(), &wopts)
         .map_err(|e| e.to_string())?;
+    if repeated > 0 {
+        eprintln!(
+            "líneas repetidas en {repeated}+ páginas del mismo sitio quitadas: {}; documentos que se quedaron sin texto: {}",
+            r.repeated_lines, r.emptied
+        );
+    }
+    if !exclude.is_empty() {
+        eprintln!(
+            "sitios con reserva de TDM: {}; documentos suyos quitados: {}",
+            exclude.len(),
+            r.excluded
+        );
+    }
     if !against.is_empty() {
         eprintln!("referencia: {} documentos", r.reference_docs);
     }

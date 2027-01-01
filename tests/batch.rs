@@ -184,6 +184,28 @@ fn batch_is_deterministic_resumable_and_dedups_across_files() {
     let kept = fs::read_to_string(&out).unwrap();
     assert!(!kept.contains("espejo.es"));
 
+    // Con la lista de sitios con reserva de TDM, los suyos no se escriben.
+    let first_host = kept
+        .lines()
+        .next()
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["url"].as_str().map(String::from))
+        .and_then(|u| url::Url::parse(&u).ok())
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap();
+    let with_host = kept
+        .lines()
+        .filter(|l| l.contains(&format!("//{first_host}/")))
+        .count() as u64;
+    let excl: std::collections::HashSet<String> = [first_host.clone()].into_iter().collect();
+    let rep_x = globaldedup::run_excluding(&[], std::slice::from_ref(&w1), None, Some(&out), &excl)
+        .unwrap();
+    assert!(with_host > 0);
+    assert_eq!((rep_x.kept, rep_x.excluded), (30 - with_host, with_host));
+    assert!(!fs::read_to_string(&out)
+        .unwrap()
+        .contains(&format!("//{first_host}/")));
+
     // Repartido entre dos "máquinas", los mismos textos.
     let (wa, wb) = (root.join("wa"), root.join("wb"));
     batch::run(

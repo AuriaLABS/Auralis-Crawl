@@ -334,6 +334,10 @@ pub struct SiteReport {
     pub stored_total: usize,
     /// Se dejó porque las primeras peticiones no dieron ninguna página útil.
     pub gave_up: bool,
+    /// Reserva de minería de textos y datos escrita en las páginas (aviso
+    /// legal, pie): regla, URL y trozo. El sitio se deja al verla.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_reservation: Option<crate::tdmtext::Reserved>,
     pub warc_files: Vec<String>,
 }
 
@@ -663,6 +667,9 @@ pub fn crawl_site_into(
         None => None,
     };
 
+    let mut reservations = crate::tdmtext::Tracker::default();
+    let mut legal_first = 0usize;
+    let mut legal_seen: HashSet<String> = HashSet::new();
     let agent = make_agent(cfg);
     let mut c = Crawler {
         cfg,
@@ -919,6 +926,18 @@ pub fn crawl_site_into(
             continue;
         }
         let html = String::from_utf8_lossy(&f.body);
+        // Reserva de TDM escrita en la página (art. 67.3 TRLPI, pie o aviso
+        // legal): el sitio entero queda fuera y se deja de pedir.
+        let page_text = crate::extract::html(&html).text;
+        if reservations.page(&site.host, &key, &page_text) {
+            c.report.text_reservation = reservations.reserved.get(&site.host).cloned();
+            log(format!("- {key}"))?;
+            progress(&format!(
+                "{}: reserva de minería de textos y datos; se deja",
+                site.host
+            ));
+            break;
+        }
         let keep = match &cfg.lang_filter {
             None => true,
             Some(filter) => match site_lang(judge(filter, &html), &site.langs) {
@@ -994,7 +1013,17 @@ pub fn crawl_site_into(
                 continue;
             }
             if !seen.contains(l.as_str()) {
-                queue.push_back((l, 0));
+                // El aviso legal y las condiciones, pronto: es donde se
+                // escriben las reservas de TDM.
+                if legal_first < 5
+                    && crate::tdmtext::legal_url(l.as_str())
+                    && legal_seen.insert(l.to_string())
+                {
+                    legal_first += 1;
+                    queue.push_front((l, 0));
+                } else {
+                    queue.push_back((l, 0));
+                }
             }
         }
     }
@@ -1567,6 +1596,11 @@ pub fn explore(
         let stem = host_stem(&s.host);
         let fin = out.join(format!("{stem}.fin"));
         let mark = fs::read_to_string(&fin).unwrap_or_default();
+        // Un sitio con reserva de TDM no se vuelve a pedir nunca.
+        if mark.trim() == "reserva-tdm" {
+            st.summary.sites_done += 1;
+            continue;
+        }
         match fs::read_to_string(&fin).map(|m| retry_site(&m, &out.join(format!("{stem}.visited"))))
         {
             Ok(Retry::FromScratch) => {
@@ -1708,7 +1742,19 @@ pub fn explore(
                 g.active -= 1;
                 match result {
                     Ok(r) => {
-                        let mark = if r.stored_total == 0 && !r.unreachable_hosts.is_empty() {
+                        if let Some(res) = &r.text_reservation {
+                            if let Ok(mut f) = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(out.join("reservas.tsv"))
+                            {
+                                let _ = writeln!(f, "{}", crate::tdmtext::tsv_line(&site.host, res));
+                            }
+                        }
+                        let mark = if r.text_reservation.is_some() {
+                            // No se vuelve a intentar.
+                            "reserva-tdm".to_string()
+                        } else if r.stored_total == 0 && !r.unreachable_hosts.is_empty() {
                             "sin-acceso".to_string()
                         } else if r.stored_total == 0 {
                             // Con «ok 0» lo dejaba una versión anterior, que

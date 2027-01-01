@@ -40,6 +40,7 @@ pub mod remote;
 pub mod robots;
 pub mod shards;
 pub mod status;
+pub mod tdmtext;
 pub mod textsig;
 pub mod warc;
 pub mod warcwriter;

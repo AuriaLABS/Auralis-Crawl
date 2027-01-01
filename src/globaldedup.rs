@@ -24,7 +24,7 @@
 
 use crate::batch;
 use crate::shards::ShardWriter;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -95,6 +95,59 @@ pub struct Report {
     pub docs: u64,
     pub kept: u64,
     pub removed: u64,
+    /// Documentos de sitios con reserva de minería de textos y datos
+    /// (`exclude`), que no se escriben.
+    pub excluded: u64,
+    /// Líneas quitadas por repetirse en varias páginas del mismo sitio
+    /// (avisos de cookies, pies, menús), y documentos que se quedaron sin
+    /// texto suficiente al quitarlas.
+    pub repeated_lines: u64,
+    pub emptied: u64,
+}
+
+/// Opciones de escritura de [`run_with`].
+#[derive(Debug, Clone, Default)]
+pub struct WriteOpts {
+    /// Hosts cuyos documentos no se escriben (reservas de TDM).
+    pub exclude: HashSet<String>,
+    /// Si es mayor que 0, se quitan las líneas que salen en al menos tantos
+    /// documentos del mismo fichero de trabajo (un WARC es de un solo sitio).
+    pub repeated_lines: u32,
+}
+
+/// Mínimo de caracteres que deja a un documento tras quitarle las líneas
+/// repetidas; con menos, no se escribe.
+const MIN_CHARS_AFTER_STRIP: usize = 200;
+
+fn line_key(l: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    l.trim().hash(&mut h);
+    h.finish()
+}
+
+/// Cuántos documentos de un fichero tienen cada línea (una vez por documento).
+fn line_counts(path: &Path) -> io::Result<HashMap<u64, u32>> {
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let text = v["text"].as_str().unwrap_or_default();
+        let keys: HashSet<u64> = text
+            .split('\n')
+            .filter(|l| !l.trim().is_empty())
+            .map(line_key)
+            .collect();
+        for k in keys {
+            *counts.entry(k).or_default() += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// Decide qué documentos se quedan. `keep[i]` para el documento `i` en el
@@ -156,6 +209,35 @@ pub fn run_against(
     shards: Option<(&Path, usize)>,
     jsonl: Option<&Path>,
 ) -> io::Result<Report> {
+    run_excluding(reference, dirs, shards, jsonl, &HashSet::new())
+}
+
+/// Como [`run_against`], sin escribir los documentos de los hosts de
+/// `exclude` (sitios con reserva de TDM, de `reservas.tsv`). Cuentan igual
+/// para la deduplicación: sus copias en otros sitios también se quitan.
+pub fn run_excluding(
+    reference: &[PathBuf],
+    dirs: &[PathBuf],
+    shards: Option<(&Path, usize)>,
+    jsonl: Option<&Path>,
+    exclude: &HashSet<String>,
+) -> io::Result<Report> {
+    let opts = WriteOpts {
+        exclude: exclude.clone(),
+        repeated_lines: 0,
+    };
+    run_with(reference, dirs, shards, jsonl, &opts)
+}
+
+/// Deduplicación completa con todas las opciones de escritura.
+pub fn run_with(
+    reference: &[PathBuf],
+    dirs: &[PathBuf],
+    shards: Option<(&Path, usize)>,
+    jsonl: Option<&Path>,
+    opts: &WriteOpts,
+) -> io::Result<Report> {
+    let exclude = &opts.exclude;
     let refs = parts(reference)?;
     let reference_docs: u64 = refs.iter().map(|p| p.docs).sum();
     let parts = parts(dirs)?;
@@ -184,6 +266,11 @@ pub fn run_against(
     };
     let mut id = reference_docs as usize;
     for p in &parts {
+        let counts = if opts.repeated_lines > 0 {
+            Some(line_counts(&p.jsonl)?)
+        } else {
+            None
+        };
         let mut n = 0u64;
         for line in BufReader::new(File::open(&p.jsonl)?).lines() {
             let line = line?;
@@ -202,15 +289,55 @@ pub fn run_against(
                 report.removed += 1;
                 continue;
             }
+            let mut v: serde_json::Value = serde_json::from_str(&line)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if !exclude.is_empty() {
+                let host = v["url"]
+                    .as_str()
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                    .unwrap_or_default();
+                if exclude.contains(&host) {
+                    report.excluded += 1;
+                    continue;
+                }
+            }
+            let mut changed = false;
+            if let Some(c) = &counts {
+                let text = v["text"].as_str().unwrap_or_default();
+                let mut dropped = 0u64;
+                let kept: Vec<&str> = text
+                    .split('\n')
+                    .filter(|l| {
+                        let rep = !l.trim().is_empty()
+                            && c.get(&line_key(l)).copied().unwrap_or(0) >= opts.repeated_lines;
+                        dropped += u64::from(rep);
+                        !rep
+                    })
+                    .collect();
+                if dropped > 0 {
+                    report.repeated_lines += dropped;
+                    let new = kept.join("\n").trim().to_string();
+                    if new.chars().count() < MIN_CHARS_AFTER_STRIP {
+                        report.emptied += 1;
+                        continue;
+                    }
+                    v["chars"] = serde_json::json!(new.chars().count());
+                    v["text"] = serde_json::Value::String(new);
+                    changed = true;
+                }
+            }
             report.kept += 1;
             if let Some(w) = sw.as_mut() {
-                let v: serde_json::Value = serde_json::from_str(&line)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 let text = v["text"].as_str().unwrap_or_default();
                 w.write(text)?;
             }
             if let Some(w) = jw.as_mut() {
-                w.write_all(line.as_bytes())?;
+                if changed {
+                    serde_json::to_writer(&mut *w, &v)?;
+                } else {
+                    w.write_all(line.as_bytes())?;
+                }
                 w.write_all(b"\n")?;
             }
         }
